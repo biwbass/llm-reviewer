@@ -1,1 +1,93 @@
 # llm-reviewer
+
+Reviews pull requests with the homelab's GPU model and posts one review per
+push. The model is `coder` (Qwen4-35B-A3B), reached through the LLM router as
+client `reviewer`. Tracked in
+[homelab-infra#217](https://github.com/biwbass/homelab-infra/issues/217).
+
+- `reviewer/review.py`: the reviewer. Standard-library Python, so it needs
+  no dependencies; the workflow sets up Python 3.12 with
+  `actions/setup-python`.
+- `.github/workflows/review.yml`: the reusable workflow that runs it.
+- `examples/caller.yml`: what a repo adds to opt in.
+
+## Opting a repo in
+
+Copy [`examples/caller.yml`](examples/caller.yml) to
+`.github/workflows/llm-review.yml` in that repo. That's all: the job runs on
+the `llm-reviewer` runners, which have the router key.
+
+The workflow skips drafts and PRs from forks. A fork's token can't post a
+review, and fork code shouldn't run on a self-hosted runner. Keep the org's
+"require approval for outside collaborators" setting on as well: a fork PR
+could edit the caller workflow itself.
+
+## What it does
+
+1. Reads the PR and its changed files from the GitHub API, using the job's
+   `GITHUB_TOKEN`. It never checks out the PR's code.
+2. Skips lockfiles, generated and vendored files, deleted files and binaries.
+   It names the skipped files in the review.
+3. Numbers each diff line by its line in the new file, and sends the diff to
+   `coder` with a `submit_review` tool: a summary plus `{path, line, body}`
+   comments. A diff that fits in `MAX_PROMPT_CHARS` (240,000 by default,
+   about 80K tokens) goes in one request; a larger one is split by file, and
+   a single file over the limit is truncated.
+4. Posts **one** review as `COMMENT`, never `REQUEST_CHANGES` or `APPROVE`.
+   Comments on lines outside the diff go in the review body instead. `@`
+   mentions in the model's output are defanged, so it can't ping anyone.
+
+A new push to the PR cancels the review still running for the old head
+(`concurrency: review-<PR number>`).
+
+## The model and the GPU
+
+- **Base URL:** `http://llm-router.llm-router.svc.cluster.local:4000/v1`,
+  model `coder`, with the key from `LLM_ROUTER_KEY`. The runner's
+  NetworkPolicy allows the router and nothing else in the cluster.
+- **Slow first request:** if the GPU host is off, a review wakes it, which
+  takes about 3.5 min before the first byte. The client timeout is 1000 s,
+  and a 502, 503 or 504 is retried twice, with backoff.
+- **The host stays up about 45 min afterwards.** If pi has an `exp/…` model
+  loaded, the review swaps `coder` back in.
+- **Reviews run one at a time** (`maxRunners: 1`).
+
+Reviewer traffic shows as `client="reviewer"` on the LLM Router dashboard.
+
+## Configuration
+
+| Variable | Default | |
+|---|---|---|
+| `LLM_ROUTER_KEY` | (required) | set on the runner pods, from OpenBao `secret/llm-reviewer/router-key` |
+| `LLM_BASE_URL` | the router, above | |
+| `LLM_MODEL` | `coder` | workflow input `model` |
+| `LLM_TIMEOUT` | `1000` | seconds per request |
+| `MAX_PROMPT_CHARS` | `240000` | workflow input `max-prompt-chars` |
+| `MAX_COMMENTS` | `25` | inline comments per review |
+| `DRY_RUN` | unset | print the review instead of posting it |
+
+## Running it by hand
+
+From a machine that can reach the router (the LAN URL is
+`https://llm.jordanthomas.site/v1`):
+
+```bash
+GITHUB_TOKEN=$(gh auth token) GITHUB_REPOSITORY=biwbass/homelab-infra \
+PR_NUMBER=218 LLM_BASE_URL=https://llm.jordanthomas.site/v1 \
+LLM_ROUTER_KEY=$(bao kv get -mount=secret -field=reviewer llm-router/config) \
+DRY_RUN=1 python3 reviewer/review.py
+```
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## Not yet
+
+- **Comment-only for now.** It isn't a required check. Judge the reviews on
+  real PRs first, then decide on branch protection and what happens when the
+  GPU is asleep or the reviewer is unreachable.
+- Reviews post as `github-actions[bot]`. Posting as the reviewer GitHub App
+  instead would need its private key on the runner.
