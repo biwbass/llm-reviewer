@@ -9,7 +9,7 @@ reads this file from the base branch.
   Python only; adding a third-party dependency is a design change, not a
   detail.
 - `.github/workflows/review.yml` is a reusable workflow that other repos
-  call at `@main`. Its inputs are an interface: renaming or removing one
+  call pinned to a release SHA. Its inputs are an interface: renaming or removing one
   breaks every caller on merge.
 - A PR here is reviewed by `main`'s version of the reviewer, not its own.
 - Tests are offline (`tests/`), with fake GitHub and model endpoints.

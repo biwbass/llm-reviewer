@@ -7,7 +7,9 @@ on:
 
 jobs:
   review:
-    uses: biwbass/llm-reviewer/.github/workflows/review.yml@main
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@adf4f307d6c8c6f4c00fe62556aee8237af51871 # v1.0.0
+    with:
+      reviewer-ref: adf4f307d6c8c6f4c00fe62556aee8237af51871 # v1.0.0, keep in step with uses: above
     # Uncomment to let the review approve or request changes, not just
     # comment.
     # with:

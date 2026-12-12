@@ -106,8 +106,9 @@ Off by default, so every review is a `COMMENT`. A repo turns them on in its
 caller:
 
 ```yaml
-    uses: biwbass/llm-reviewer/.github/workflows/review.yml@main
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@adf4f307d6c8c6f4c00fe62556aee8237af51871 # v1.0.0
     with:
+      reviewer-ref: adf4f307d6c8c6f4c00fe62556aee8237af51871 # v1.0.0
       verdicts: true
 ```
 
@@ -160,6 +161,26 @@ App so nothing else can post a passing check under the same name:
 Drafts and fork PRs get no review, so no check: they stay blocked until an
 admin overrides. The App's approvals themselves don't count toward
 "required approving reviews", because it has no write access to code.
+
+## Releases and pinning
+
+Callers pin a **tagged release by its commit SHA**, never `@main` or a bare
+tag, and pass the same SHA as `reviewer-ref`:
+
+```yaml
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@<sha> # vX.Y.Z
+    with:
+      reviewer-ref: <sha> # vX.Y.Z
+```
+
+`reviewer-ref` is the ref the script is checked out at. Leave it out and the
+pinned workflow still runs `main`'s script.
+
+To release: merge to `main`, then create a release `vX.Y.Z` on that commit
+(`gh release create vX.Y.Z --target <sha>`). Then bump the SHA and the comment
+in each caller: `examples/caller.yml`, biwbass/dev-template, the workflow
+template in biwbass/.github, and every repo that runs the reviewer. Every
+action inside `review.yml` is pinned the same way.
 
 ## Configuration
 
