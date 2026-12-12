@@ -102,8 +102,11 @@ budget adds roughly a minute per review.
 
 ## Verdicts
 
-Off by default, so every review is a `COMMENT`. A repo turns them on in its
-caller:
+The workflow input `verdicts` defaults to off, so a caller that doesn't set
+it gets `COMMENT` reviews only. `examples/caller.yml`, biwbass/dev-template
+and the biwbass/.github workflow template all set it, so a repo that copies
+one of them starts with verdicts on. Remove the line for comment-only
+reviews. In a caller:
 
 ```yaml
     uses: biwbass/llm-reviewer/.github/workflows/review.yml@adf4f307d6c8c6f4c00fe62556aee8237af51871 # v1.0.0
@@ -130,9 +133,10 @@ anyone else's. If GitHub refuses a verdict, for example "Allow GitHub
 Actions to approve pull requests" is off and the review fell back to
 `github-actions[bot]`, the review is posted as a `COMMENT` with a note.
 
-An approval doesn't merge anything. If a branch rule counts approvals, the
-App's approval counts too, so decide whether you want that before turning
-verdicts on in a protected repo.
+An approval doesn't merge anything, and it doesn't count toward a branch
+rule's "required approving reviews": GitHub only counts reviewers with write
+access, and the App can't write code. A change request blocks a merge only
+through the `LLM review` check (see "Requiring the review").
 
 ## Requiring the review
 
