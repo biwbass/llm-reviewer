@@ -133,6 +133,34 @@ An approval doesn't merge anything. If a branch rule counts approvals, the
 App's approval counts too, so decide whether you want that before turning
 verdicts on in a protected repo.
 
+## Requiring the review
+
+Each run posts an **`LLM review`** check on the PR's head commit, from the
+`llm-review-biwbass` App:
+
+| Outcome | Check |
+|---|---|
+| `APPROVE` or `COMMENT` | success |
+| `REQUEST_CHANGES` (even if GitHub refused to post it as one) | failure |
+| The review couldn't be done (model unreachable, an API error) | failure, "Not reviewed" |
+| Every changed file was skipped | success, "Nothing to review" |
+
+A change request only happens with `verdicts: true`, so a repo that gates on
+the check should turn verdicts on too.
+
+To make it a gate, require the check in the repo's ruleset, pinned to the
+App so nothing else can post a passing check under the same name:
+
+```json
+{"type": "required_status_checks", "parameters": {
+  "strict_required_status_checks_policy": false,
+  "required_status_checks": [{"context": "LLM review", "integration_id": 6182418}]}}
+```
+
+Drafts and fork PRs get no review, so no check: they stay blocked until an
+admin overrides. The App's approvals themselves don't count toward
+"required approving reviews", because it has no write access to code.
+
 ## Configuration
 
 | Variable | Default | |

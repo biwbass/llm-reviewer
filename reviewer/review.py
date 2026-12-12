@@ -21,6 +21,10 @@ the environment:
   ALLOW_VERDICTS      if "true", the review may APPROVE or REQUEST_CHANGES;
                       otherwise it is always a COMMENT
   DRY_RUN             if set, print the review instead of posting it
+
+Each run also posts an "LLM review" check run on the PR's head commit, if
+the token may (checks: write). It passes unless the review requests changes,
+and fails if the review couldn't be done, so a repo can require it.
 """
 
 import fnmatch
@@ -567,6 +571,53 @@ def dismiss_stale_change_requests(cfg, posted):
         log(f"couldn't dismiss earlier change requests: {e}")
 
 
+CHECK_NAME = "LLM review"
+
+
+def start_check(cfg, head_sha):
+    """Open the "LLM review" check on the head commit. Returns its id, or None
+    if the token can't post checks (the review still goes ahead)."""
+    if cfg["dry_run"]:
+        return None
+    try:
+        run = github("POST", f"/repos/{cfg['repo']}/check-runs", cfg["token"], {
+            "name": CHECK_NAME,
+            "head_sha": head_sha,
+            "status": "in_progress",
+            "output": {"title": "Reviewing", "summary": "The local model is reviewing this commit."},
+        })
+        return run["id"]
+    except HTTPFailure as e:
+        log(f"couldn't open the {CHECK_NAME} check ({e}); reviewing without it")
+        return None
+
+
+def finish_check(cfg, check_id, conclusion, title, summary):
+    if check_id is None:
+        return
+    try:
+        github("PATCH", f"/repos/{cfg['repo']}/check-runs/{check_id}", cfg["token"], {
+            "status": "completed",
+            "conclusion": conclusion,
+            "output": {"title": title, "summary": summary[:60000]},
+        })
+    except HTTPFailure as e:
+        log(f"couldn't finish the {CHECK_NAME} check: {e}")
+
+
+def check_result(event, posted):
+    """The check's conclusion and title for a review that was posted.
+
+    Fails only on a change request: the verdict the review reached, even if
+    GitHub refused to post it as one.
+    """
+    link = f" See {posted['html_url']}." if posted and posted.get("html_url") else ""
+    if event == "REQUEST_CHANGES":
+        return "failure", "Changes requested", "The LLM review requested changes." + link
+    titles = {"APPROVE": "Approved", "COMMENT": "Reviewed"}
+    return "success", titles.get(event, "Reviewed"), "The LLM review found nothing that blocks a merge." + link
+
+
 def config():
     env = os.environ
     missing = [k for k in ("GITHUB_TOKEN", "GITHUB_REPOSITORY", "PR_NUMBER", "LLM_ROUTER_KEY") if not env.get(k)]
@@ -602,6 +653,20 @@ def list_files(cfg):
 def main():
     cfg = config()
     pr = github("GET", f"/repos/{cfg['repo']}/pulls/{cfg['pr']}", cfg["token"])
+    check_id = start_check(cfg, pr["head"]["sha"])
+    try:
+        conclusion, title, summary = review_pr(cfg, pr)
+    except BaseException as e:
+        # Not reviewed is not passed: a repo that requires the check waits
+        # (or an admin overrides) rather than merging unreviewed.
+        finish_check(cfg, check_id, "failure", "Not reviewed",
+                     f"The review couldn't be done: {type(e).__name__}: {str(e)[:2000]}")
+        raise
+    finish_check(cfg, check_id, conclusion, title, summary)
+
+
+def review_pr(cfg, pr):
+    """Review the PR and post the review. Returns the check's result."""
     files = list_files(cfg)
 
     blocks, commentable, skipped = [], {}, []
@@ -620,7 +685,8 @@ def main():
 
     if not blocks:
         log("nothing to review: every file was skipped")
-        return
+        return "success", "Nothing to review", "Every changed file was skipped: " + ", ".join(
+            f"{p} ({why})" for p, why in skipped) + "."
 
     head_sha, base_sha = pr["head"]["sha"], pr["base"]["sha"]
     guidance, guidance_files = guidance_text(cfg, base_sha)
@@ -651,6 +717,7 @@ def main():
     log(f"posted a {posted['state'] if posted else event} review with {len(comments)} inline comment(s)")
     if posted and posted.get("state") != "CHANGES_REQUESTED":
         dismiss_stale_change_requests(cfg, posted)
+    return check_result(event, posted)
 
 
 if __name__ == "__main__":
