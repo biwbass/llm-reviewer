@@ -41,6 +41,20 @@ could edit the caller workflow itself.
 A new push to the PR cancels the review still running for the old head
 (`concurrency: review-<PR number>`).
 
+## The model and the GPU
+
+- **Base URL:** `http://llm-router.llm-router.svc.cluster.local:4000/v1`,
+  model `coder`, with the key from `LLM_ROUTER_KEY`. The runner's
+  NetworkPolicy allows the router and nothing else in the cluster.
+- **Slow first request:** if the GPU host is off, a review wakes it, which
+  takes about 3.5 min before the first byte. The client timeout is 1000 s,
+  and a 502, 503 or 504 is retried twice, with backoff.
+- **The host stays up about 45 min afterwards.** If pi has an `exp/…` model
+  loaded, the review swaps `coder` back in.
+- **Reviews run one at a time** (`maxRunners: 1`).
+
+Reviewer traffic shows as `client="reviewer"` on the LLM Router dashboard.
+
 ## Context
 
 The model sees more than the diff, so it doesn't flag things the rest of the
@@ -65,20 +79,6 @@ Each part of the prompt is wrapped in its own tag (`<guidance>`,
 `<pull_request>`, `<full_files>`, `<diff>`), and the system prompt treats
 all of it as data. Prompts are read at about 1,000 tokens/s, so a full
 budget adds roughly a minute per review.
-
-## The model and the GPU
-
-- **Base URL:** `http://llm-router.llm-router.svc.cluster.local:4000/v1`,
-  model `coder`, with the key from `LLM_ROUTER_KEY`. The runner's
-  NetworkPolicy allows the router and nothing else in the cluster.
-- **Slow first request:** if the GPU host is off, a review wakes it, which
-  takes about 3.5 min before the first byte. The client timeout is 1000 s,
-  and a 502, 503 or 504 is retried twice, with backoff.
-- **The host stays up about 45 min afterwards.** If pi has an `exp/…` model
-  loaded, the review swaps `coder` back in.
-- **Reviews run one at a time** (`maxRunners: 1`).
-
-Reviewer traffic shows as `client="reviewer"` on the LLM Router dashboard.
 
 ## Configuration
 
