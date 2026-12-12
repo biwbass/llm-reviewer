@@ -49,6 +49,8 @@ jobs:
     # A wake from host-off is about 3.5 min, and each request may wait up to
     # ~17 min with retries; large PRs take several requests.
     timeout-minutes: 90
+    env:
+      PYTHON_VERSION: "3.12"
     steps:
       - name: Check out the reviewer
         uses: actions/checkout@v4
@@ -58,10 +60,22 @@ jobs:
           path: .llm-reviewer
           persist-credentials: false
 
+      # Runner pods start empty, so setup-python would download and install
+      # the interpreter on every run (about 80 s on the Pis). Cache the
+      # installed tool-cache folder instead: setup-python finds 3.12 there
+      # and skips the download. Caches belong to the calling repo, so each
+      # repo fills its own on its first review. Bump the -v suffix to pick
+      # up a newer 3.12 patch release.
+      - name: Cache Python
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.tool_cache }}/Python
+          key: python-${{ env.PYTHON_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
+          python-version: ${{ env.PYTHON_VERSION }}
 
       # The review is posted as the llm-review GitHub App. Its Client ID and
       # private key are in the runner pod's environment (REVIEW_APP_*, from

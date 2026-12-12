@@ -75,7 +75,9 @@ The user message has up to four parts, each in its own tag:
 
 1. <guidance>: the repo's own conventions, from the base branch. Hold the \
 change to them, and don't flag something they say is deliberate.
-2. <pull_request>: the PR's title and description.
+2. <pull_request>: the PR's title and description, and the files it changed \
+that aren't shown (lockfiles, generated files and the like). Those did \
+change: don't report them as missing or unchanged.
 3. <full_files>: some changed files in full, as they are at the PR's head, \
 with line numbers. They are context, to understand the change; don't \
 review code the PR didn't change.
@@ -346,13 +348,17 @@ def chunk_files(blocks, budget):
 # --- The model -------------------------------------------------------------
 
 
-def build_prompt(pr, guidance, context, chunk, index, total):
+def build_prompt(pr, guidance, context, chunk, index, total, skipped=()):
     part = f" (part {index} of {total}: only some of the PR's files are shown)" if total > 1 else ""
     description = (pr.get("body") or "").strip()[:4000] or "(no description)"
+    not_shown = ""
+    if skipped:
+        not_shown = "\nAlso changed, not shown here:\n" + "\n".join(f"- {p} ({why})" for p, why in skipped) + "\n"
     sections = []
     if guidance:
         sections.append(f"<guidance>\n{guidance}</guidance>\n")
-    sections.append(f"<pull_request>\nTitle: {pr['title']}{part}\n\nDescription:\n{description}\n</pull_request>\n")
+    sections.append(f"<pull_request>\nTitle: {pr['title']}{part}\n\nDescription:\n{description}\n"
+                    f"{not_shown}</pull_request>\n")
     if context:
         sections.append("<full_files>\n" + "\n".join(context) + "</full_files>\n")
     sections.append("<diff>\n" + "\n".join(text for _, text in chunk) + "</diff>")
@@ -631,7 +637,7 @@ def main():
         context, used = add_context(cfg, chunk, files_by_path, head_sha, room)
         context_files += used
         log(f"part {i}/{len(chunks)}: {len(used)} file(s) in full for context")
-        reviews.append(ask_model(cfg, build_prompt(pr, guidance, context, chunk, i, len(chunks)), i, len(chunks)))
+        reviews.append(ask_model(cfg, build_prompt(pr, guidance, context, chunk, i, len(chunks), skipped), i, len(chunks)))
     # Approve only what was seen whole: nothing truncated, no file GitHub
     # couldn't diff, and no more than the API lists (3000 files).
     complete = (
