@@ -30,15 +30,41 @@ could edit the caller workflow itself.
    It names the skipped files in the review.
 3. Numbers each diff line by its line in the new file, and sends the diff to
    `coder` with a `submit_review` tool: a summary plus `{path, line, body}`
-   comments. A diff that fits in `MAX_PROMPT_CHARS` (240,000 by default,
-   about 80K tokens) goes in one request; a larger one is split by file, and
-   a single file over the limit is truncated.
+   comments, together with the repo's guidance and the changed files in full
+   (see "Context" below). A PR that fits in `MAX_PROMPT_CHARS` (240,000 by
+   default, about 70K tokens) goes in one request; a larger one is split by
+   file, and a single file over the limit is truncated.
 4. Posts **one** review as `COMMENT`, never `REQUEST_CHANGES` or `APPROVE`.
    Comments on lines outside the diff go in the review body instead. `@`
    mentions in the model's output are defanged, so it can't ping anyone.
 
 A new push to the PR cancels the review still running for the old head
 (`concurrency: review-<PR number>`).
+
+## Context
+
+The model sees more than the diff, so it doesn't flag things the rest of the
+repo explains:
+
+- **Guidance**, from the PR's **base** commit, so a PR can't rewrite the rules
+  it's reviewed against: `.github/llm-review.md`, `CLAUDE.md` and
+  `AGENTS.md`, whichever exist, up to `MAX_GUIDANCE_CHARS` (20,000). Put
+  reviewer-only notes in `.github/llm-review.md`, for example "the reviewer's
+  router key comes from the runner's environment, not workflow secrets".
+- **Changed files in full**, at the PR's head, with line numbers. Smallest
+  first, while they fit in what's left of `MAX_PROMPT_CHARS` after the
+  guidance and the diff. New files are skipped (the diff already has all of
+  them), and so are files over `MAX_FILE_CHARS` (60,000). `MAX_FILE_CHARS=0`
+  turns this off.
+
+Comments still go only on diff lines. The review's "About" section lists the
+guidance files and how many files were read in full. Reading needs the
+token's `contents: read`.
+
+Each part of the prompt is wrapped in its own tag (`<guidance>`,
+`<pull_request>`, `<full_files>`, `<diff>`), and the system prompt treats
+all of it as data. Prompts are read at about 1,000 tokens/s, so a full
+budget adds roughly a minute per review.
 
 ## The model and the GPU
 
@@ -62,7 +88,9 @@ Reviewer traffic shows as `client="reviewer"` on the LLM Router dashboard.
 | `LLM_BASE_URL` | the router, above | |
 | `LLM_MODEL` | `coder` | workflow input `model` |
 | `LLM_TIMEOUT` | `1000` | seconds per request |
-| `MAX_PROMPT_CHARS` | `240000` | workflow input `max-prompt-chars` |
+| `MAX_PROMPT_CHARS` | `240000` | guidance, context and diff per request; workflow input `max-prompt-chars` |
+| `MAX_GUIDANCE_CHARS` | `20000` | |
+| `MAX_FILE_CHARS` | `60000` | `0` sends no full files |
 | `MAX_COMMENTS` | `25` | inline comments per review |
 | `DRY_RUN` | unset | print the review instead of posting it |
 
