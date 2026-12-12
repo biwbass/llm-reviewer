@@ -17,7 +17,7 @@ reads this file from the base branch.
 ## The reviewer's own workflow
 
 - `.github/workflows/llm-review.yml` calls a reusable workflow in
-  `biwbass/llm-reviewer` (this repo's `review.yml`, at `main`).
+  `biwbass/llm-reviewer` (this repo's `review.yml`, pinned to a release SHA).
 - It needs no `secrets:` block: the router key and the review App's
   credential are in the runner's environment.
 - It already skips drafts and PRs from forks.
