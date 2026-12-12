@@ -20,9 +20,15 @@ on:
         type: string
         default: coder
       max-prompt-chars:
-        description: Diff characters per model request.
+        description: Guidance, context and diff characters per model request.
         type: number
         default: 240000
+      verdicts:
+        description: >-
+          Let the review APPROVE or REQUEST_CHANGES. Off, every review is a
+          COMMENT.
+        type: boolean
+        default: false
 
 jobs:
   review:
@@ -103,6 +109,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LLM_MODEL: ${{ inputs.model }}
           MAX_PROMPT_CHARS: ${{ inputs.max-prompt-chars }}
+          ALLOW_VERDICTS: ${{ inputs.verdicts }}
           # LLM_ROUTER_KEY comes from the runner pod's environment.
         run: |
           if [ -z "${LLM_ROUTER_KEY:-}" ]; then
