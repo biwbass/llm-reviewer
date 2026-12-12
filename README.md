@@ -13,13 +13,10 @@ client `reviewer`. Tracked in
 
 ## Opting a repo in
 
-1. Copy [`examples/caller.yml`](examples/caller.yml) to
-   `.github/workflows/llm-review.yml` in that repo. The job runs on the
-   `llm-reviewer` runners, which have the router key and the App's
-   credential.
-2. Add the repo to the `llm-review-biwbass` App's installation (biwbass →
-   Settings → GitHub Apps → llm-review-biwbass → Configure). Until then the
-   token step fails for that repo.
+Copy [`examples/caller.yml`](examples/caller.yml) to
+`.github/workflows/llm-review.yml` in that repo. That's all: the job runs on
+the `llm-reviewer` runners, which have the router key and the App's
+credential, and the App is installed on every repo in the org.
 
 The workflow skips drafts and PRs from forks. A fork's token can't post a
 review, and fork code shouldn't run on a self-hosted runner. Keep the org's
@@ -59,7 +56,8 @@ and posts as `github-actions[bot]` with the job's own token.
 The App is separate from `review-runner-biwbass`, which registers the runner
 scale set: that one can manage the org's self-hosted runners, and its key has
 no business on a runner pod. Setup is in homelab-infra's
-`apps/llm-reviewer/README.md`. Install the App on every repo that opts in.
+`apps/llm-reviewer/README.md`. It's installed org-wide, on all
+repositories.
 
 ## The model and the GPU
 
