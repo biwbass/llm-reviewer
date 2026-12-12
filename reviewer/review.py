@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Review a pull request with the local GPU model and post one review.
 
-Standard library only, so it runs on the stock actions-runner image with no
-setup step. Configuration comes from the environment:
+Standard library only: no dependencies to install. Configuration comes from
+the environment:
 
   GITHUB_TOKEN        token that can read the PR and post a review
   GITHUB_REPOSITORY   owner/name

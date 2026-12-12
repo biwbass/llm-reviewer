@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      # The runner image's python3 (Ubuntu 24.04, 3.12), like the
-      # llm-reviewer runners'.
+      # The same Python as review.yml.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
       - run: python3 -m unittest discover -s tests -v

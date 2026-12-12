@@ -3,8 +3,9 @@
 #
 # It runs on the llm-reviewer scale set (homelab-infra
 # apps/arc-runners-llm-reviewer), whose pods carry LLM_ROUTER_KEY and can
-# reach the LLM router. The script is checked out from this repo each run;
-# nothing is installed on the runner.
+# reach the LLM router. The script is checked out from this repo each run,
+# and setup-python provides the interpreter, so the run doesn't depend on
+# what the runner image ships.
 name: LLM review
 
 on:
@@ -50,6 +51,11 @@ jobs:
           ref: ${{ inputs.reviewer-ref }}
           path: .llm-reviewer
           persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
 
       - name: Review
         env:

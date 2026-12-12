@@ -5,8 +5,9 @@ push. The model is `coder` (Qwen4-35B-A3B), reached through the LLM router as
 client `reviewer`. Tracked in
 [homelab-infra#217](https://github.com/biwbass/homelab-infra/issues/217).
 
-- `reviewer/review.py`: the reviewer. Standard-library Python, so it runs on
-  the stock actions-runner image with no setup step.
+- `reviewer/review.py`: the reviewer. Standard-library Python, so it needs
+  no dependencies; the workflow sets up Python 3.12 with
+  `actions/setup-python`.
 - `.github/workflows/review.yml`: the reusable workflow that runs it.
 - `examples/caller.yml`: what a repo adds to opt in.
 
