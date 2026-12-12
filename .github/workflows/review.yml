@@ -53,7 +53,7 @@ jobs:
       PYTHON_VERSION: "3.12"
     steps:
       - name: Check out the reviewer
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: biwbass/llm-reviewer
           ref: ${{ inputs.reviewer-ref }}
@@ -67,13 +67,13 @@ jobs:
       # repo fills its own on its first review. Bump the -v suffix to pick
       # up a newer 3.12 patch release.
       - name: Cache Python
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.tool_cache }}/Python
           key: python-${{ env.PYTHON_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
@@ -109,7 +109,7 @@ jobs:
       - name: Get a token for the review App
         id: token
         if: steps.app.outputs.present == 'true'
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ steps.app.outputs.client-id }}
           private-key: ${{ steps.app.outputs.private-key }}
