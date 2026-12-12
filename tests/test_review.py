@@ -19,10 +19,10 @@ PATCH = """@@ -1,4 +1,5 @@
 \\ No newline at end of file"""
 
 
-def tool_response(summary, comments):
+def tool_response(summary, comments, verdict="comment"):
     return {"choices": [{"message": {"tool_calls": [{"function": {
         "name": "submit_review",
-        "arguments": json.dumps({"summary": summary, "comments": comments}),
+        "arguments": json.dumps({"summary": summary, "comments": comments, "verdict": verdict}),
     }}]}}]}
 
 
@@ -62,7 +62,12 @@ class Chunking(unittest.TestCase):
 class ParseReview(unittest.TestCase):
     def test_tool_call(self):
         r = review.parse_review(tool_response("ok", [{"path": "a.py", "line": "3", "body": "bug"}]))
-        self.assertEqual(r, {"summary": "ok", "comments": [{"path": "a.py", "line": 3, "body": "bug"}]})
+        self.assertEqual(r, {"summary": "ok", "comments": [{"path": "a.py", "line": 3, "body": "bug"}],
+                             "verdict": "comment"})
+
+    def test_unknown_verdict_is_comment(self):
+        r = review.parse_review(tool_response("ok", [], verdict="merge it"))
+        self.assertEqual(r["verdict"], "comment")
 
     def test_json_in_content(self):
         resp = {"choices": [{"message": {"content": 'Here:\n{"summary": "s", "comments": []}'}}]}
@@ -70,7 +75,7 @@ class ParseReview(unittest.TestCase):
 
     def test_plain_text(self):
         resp = {"choices": [{"message": {"content": "Looks fine."}}]}
-        self.assertEqual(review.parse_review(resp), {"summary": "Looks fine.", "comments": []})
+        self.assertEqual(review.parse_review(resp), {"summary": "Looks fine.", "comments": [], "verdict": "comment"})
 
     def test_bad_comments_dropped(self):
         r = review.parse_review(tool_response("s", [{"path": "a"}, {"path": "a", "line": "x", "body": "b"}]))
@@ -79,7 +84,7 @@ class ParseReview(unittest.TestCase):
 
 CFG = {"token": "t", "repo": "o/r", "pr": 7, "key": "k", "base_url": "http://router/v1",
        "model": "coder", "timeout": 5, "budget": 240000, "guidance_budget": 20000,
-       "max_file_chars": 60000, "max_comments": 25, "dry_run": False}
+       "max_file_chars": 60000, "max_comments": 25, "allow_verdicts": False, "dry_run": False}
 
 
 class BuildReview(unittest.TestCase):
@@ -89,7 +94,7 @@ class BuildReview(unittest.TestCase):
             {"path": "a.py", "line": 99, "body": "off the diff"},
             {"path": "nope.py", "line": 1, "body": "wrong file"},
         ]}]
-        body, placed = review.build_review(CFG, reviews, {"a.py": {1, 2}}, 1, [("yarn.lock", "lockfile")], 1)
+        body, placed, _ = review.build_review(CFG, reviews, {"a.py": {1, 2}}, 1, [("yarn.lock", "lockfile")], 1)
         self.assertEqual(placed, [{"path": "a.py", "line": 2, "side": "RIGHT", "body": "real"}])
         self.assertIn("`a.py:99`", body)
         self.assertIn("`nope.py:1`", body)
@@ -98,8 +103,33 @@ class BuildReview(unittest.TestCase):
 
     def test_comment_cap(self):
         reviews = [{"summary": "s", "comments": [{"path": "a", "line": 1, "body": str(i)} for i in range(5)]}]
-        _, placed = review.build_review(dict(CFG, max_comments=2), reviews, {"a": {1}}, 1, [], 1)
+        _, placed, _ = review.build_review(dict(CFG, max_comments=2), reviews, {"a": {1}}, 1, [], 1)
         self.assertEqual(len(placed), 2)
+
+
+class Verdict(unittest.TestCase):
+    ON = dict(CFG, allow_verdicts=True)
+
+    def event(self, verdicts, n_comments=0, complete=True, cfg=None):
+        reviews = [{"verdict": v} for v in verdicts]
+        return review.review_event(cfg or self.ON, reviews, n_comments, complete)
+
+    def test_off_is_always_comment(self):
+        self.assertEqual(self.event(["approve"], cfg=CFG), "COMMENT")
+        self.assertEqual(self.event(["request_changes"], 1, cfg=CFG), "COMMENT")
+
+    def test_approve(self):
+        self.assertEqual(self.event(["approve", "approve"]), "APPROVE")
+
+    def test_approve_needs_every_part_no_comments_and_the_whole_diff(self):
+        self.assertEqual(self.event(["approve", "comment"]), "COMMENT")
+        self.assertEqual(self.event(["approve"], n_comments=1), "COMMENT")
+        self.assertEqual(self.event(["approve"], complete=False), "COMMENT")
+        self.assertEqual(self.event([]), "COMMENT")
+
+    def test_request_changes_wins_but_needs_a_comment(self):
+        self.assertEqual(self.event(["approve", "request_changes"], 2), "REQUEST_CHANGES")
+        self.assertEqual(self.event(["request_changes"], 0), "COMMENT")
 
 
 class EndToEnd(unittest.TestCase):
@@ -124,6 +154,9 @@ class EndToEnd(unittest.TestCase):
             ("a.py", "abc"): b"import os\nimport json\nimport re\n\ndef main():\n    pass",
         }
         self.raw_requests = []
+        self.existing_reviews = []
+        self.dismissed = []
+        self.refuse_verdicts = False
 
     def fake_raw(self, path, token):
         self.assertEqual(token, "t")
@@ -153,9 +186,19 @@ class EndToEnd(unittest.TestCase):
                 {"filename": "old.py", "status": "removed", "patch": "@@ -1 +0,0 @@\n-x"},
             ]
         if method == "POST" and path == "/repos/o/r/pulls/7/reviews":
+            if self.refuse_verdicts and body["event"] != "COMMENT":
+                raise review.HTTPFailure(422, "Can not approve your own pull request")
             if self.reject_inline and body["comments"]:
                 raise review.HTTPFailure(422, "line must be part of the diff")
             self.posts.append(body)
+            state = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(body["event"], "COMMENTED")
+            return {"id": 99, "state": state, "commit_id": body["commit_id"],
+                    "user": {"login": "llm-review-biwbass[bot]"}}
+        if method == "GET" and path.startswith("/repos/o/r/pulls/7/reviews?"):
+            return self.existing_reviews
+        m = re.match(r"^/repos/o/r/pulls/7/reviews/(\d+)/dismissals$", path)
+        if method == "PUT" and m:
+            self.dismissed.append(int(m.group(1)))
             return {}
         raise AssertionError(f"unexpected {method} {url}")
 
@@ -247,6 +290,53 @@ class EndToEnd(unittest.TestCase):
         with self.assertRaises(review.HTTPFailure):
             self.run_main()
         self.assertEqual(len(self.model_calls), 1)
+
+    def test_verdicts_off_by_default(self):
+        self.model_replies = [tool_response("fine", [], verdict="approve")]
+        self.run_main()
+        self.assertEqual(self.posts[0]["event"], "COMMENT")
+
+    def test_approves_when_allowed(self):
+        self.model_replies = [tool_response("fine", [], verdict="approve")]
+        self.run_main(ALLOW_VERDICTS="true")
+        self.assertEqual(self.posts[0]["event"], "APPROVE")
+        self.assertIn('"verdict"', json.dumps(self.model_calls[0]["tools"]))
+
+    def test_requests_changes_when_allowed(self):
+        self.model_replies = [tool_response("bug", [{"path": "a.py", "line": 3, "body": "breaks"}],
+                                            verdict="request_changes")]
+        self.run_main(ALLOW_VERDICTS="true")
+        self.assertEqual(self.posts[0]["event"], "REQUEST_CHANGES")
+        self.assertEqual(self.dismissed, [])
+
+    def test_no_approval_when_a_file_was_truncated(self):
+        self.repo_files.clear()
+        self.model_replies = [tool_response("fine", [], verdict="approve")] * 2
+        self.run_main(ALLOW_VERDICTS="true", MAX_PROMPT_CHARS="150", MAX_GUIDANCE_CHARS="1")
+        self.assertEqual(self.posts[0]["event"], "COMMENT")
+        self.assertIn("Not approved: part of the diff", self.posts[0]["body"])
+        self.assertEqual(len(self.model_calls), 2)
+
+    def test_refused_verdict_posts_as_comment(self):
+        self.refuse_verdicts = True
+        self.model_replies = [tool_response("fine", [], verdict="approve")]
+        self.run_main(ALLOW_VERDICTS="true")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.posts[0]["event"], "COMMENT")
+        self.assertIn("refused this review's verdict (APPROVE)", self.posts[0]["body"])
+
+    def test_dismisses_only_its_own_stale_change_requests(self):
+        bot, other = {"login": "llm-review-biwbass[bot]"}, {"login": "someone"}
+        self.existing_reviews = [
+            {"id": 1, "state": "CHANGES_REQUESTED", "user": bot},
+            {"id": 2, "state": "CHANGES_REQUESTED", "user": other},
+            {"id": 3, "state": "COMMENTED", "user": bot},
+            {"id": 4, "state": "DISMISSED", "user": bot},
+        ]
+        self.model_replies = [tool_response("better now", [])]
+        self.run_main(ALLOW_VERDICTS="true")
+        self.assertEqual(self.posts[0]["event"], "COMMENT")
+        self.assertEqual(self.dismissed, [1])
 
     def test_422_falls_back_to_body(self):
         self.reject_inline = True

@@ -8,6 +8,10 @@ on:
 jobs:
   review:
     uses: biwbass/llm-reviewer/.github/workflows/review.yml@main
+    # Uncomment to let the review approve or request changes, not just
+    # comment.
+    # with:
+    #   verdicts: true
     permissions:
       contents: read
       pull-requests: write

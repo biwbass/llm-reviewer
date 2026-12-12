@@ -35,8 +35,9 @@ could edit the caller workflow itself.
    (see "Context" below). A PR that fits in `MAX_PROMPT_CHARS` (240,000 by
    default, about 70K tokens) goes in one request; a larger one is split by
    file, and a single file over the limit is truncated.
-4. Posts **one** review as `COMMENT`, never `REQUEST_CHANGES` or `APPROVE`.
-   Comments on lines outside the diff go in the review body instead. `@`
+4. Posts **one** review: a `COMMENT`, or with `verdicts: true` an `APPROVE`
+   or `REQUEST_CHANGES` (see "Verdicts" below). Comments on lines outside the
+   diff go in the review body instead. `@`
    mentions in the model's output are defanged, so it can't ping anyone.
 
 A new push to the PR cancels the review still running for the old head
@@ -99,6 +100,39 @@ Each part of the prompt is wrapped in its own tag (`<guidance>`,
 all of it as data. Prompts are read at about 1,000 tokens/s, so a full
 budget adds roughly a minute per review.
 
+## Verdicts
+
+Off by default, so every review is a `COMMENT`. A repo turns them on in its
+caller:
+
+```yaml
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@main
+    with:
+      verdicts: true
+```
+
+The model picks `approve`, `request_changes` or `comment`, and the script
+holds it to these rules:
+
+- **`REQUEST_CHANGES`** if any part of the PR asks for it, and only with at
+  least one comment saying what to change. Without one it's a `COMMENT`.
+- **`APPROVE`** only if every part approves, nothing was raised, and the
+  whole diff was seen: no file truncated, none GitHub couldn't diff, and
+  fewer than 3,000 files. Skipped lockfiles and generated files don't block
+  it.
+- **`COMMENT`** otherwise.
+
+GitHub counts a reviewer's latest approval or change request, and a later
+comment doesn't replace it. So when a new review isn't a change request,
+the reviewer dismisses its own earlier change requests on the PR, and never
+anyone else's. If GitHub refuses a verdict, for example "Allow GitHub
+Actions to approve pull requests" is off and the review fell back to
+`github-actions[bot]`, the review is posted as a `COMMENT` with a note.
+
+An approval doesn't merge anything. If a branch rule counts approvals, the
+App's approval counts too, so decide whether you want that before turning
+verdicts on in a protected repo.
+
 ## Configuration
 
 | Variable | Default | |
@@ -112,6 +146,7 @@ budget adds roughly a minute per review.
 | `MAX_GUIDANCE_CHARS` | `20000` | |
 | `MAX_FILE_CHARS` | `60000` | `0` sends no full files |
 | `MAX_COMMENTS` | `25` | inline comments per review |
+| `ALLOW_VERDICTS` | unset | `true` lets the review approve or request changes; workflow input `verdicts` |
 | `DRY_RUN` | unset | print the review instead of posting it |
 
 ## Running it by hand
@@ -134,6 +169,6 @@ python3 -m unittest discover -s tests
 
 ## Not yet
 
-- **Comment-only for now.** It isn't a required check. Judge the reviews on
-  real PRs first, then decide on branch protection and what happens when the
-  GPU is asleep or the reviewer is unreachable.
+- **Not a required check.** Decide on branch protection, and what happens
+  when the GPU is asleep or the reviewer is unreachable, once the reviews
+  have proved themselves.
