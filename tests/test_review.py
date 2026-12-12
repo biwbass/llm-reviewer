@@ -157,6 +157,8 @@ class EndToEnd(unittest.TestCase):
         self.existing_reviews = []
         self.dismissed = []
         self.refuse_verdicts = False
+        self.checks = {}          # id -> the check run's latest state
+        self.refuse_checks = False
 
     def fake_raw(self, path, token):
         self.assertEqual(token, "t")
@@ -199,6 +201,17 @@ class EndToEnd(unittest.TestCase):
         m = re.match(r"^/repos/o/r/pulls/7/reviews/(\d+)/dismissals$", path)
         if method == "PUT" and m:
             self.dismissed.append(int(m.group(1)))
+            return {}
+        if method == "POST" and path == "/repos/o/r/check-runs":
+            if self.refuse_checks:
+                raise review.HTTPFailure(403, "Resource not accessible by integration")
+            self.assertEqual(body["name"], "LLM review")
+            self.assertEqual(body["head_sha"], "abc")
+            self.checks[500] = dict(body)
+            return {"id": 500}
+        m = re.match(r"^/repos/o/r/check-runs/(\d+)$", path)
+        if method == "PATCH" and m:
+            self.checks[int(m.group(1))].update(body)
             return {}
         raise AssertionError(f"unexpected {method} {url}")
 
@@ -344,6 +357,52 @@ class EndToEnd(unittest.TestCase):
         self.run_main(ALLOW_VERDICTS="true")
         self.assertEqual(self.posts[0]["event"], "COMMENT")
         self.assertEqual(self.dismissed, [1])
+
+    def check(self):
+        self.assertEqual(list(self.checks), [500])
+        return self.checks[500]
+
+    def test_check_passes_on_a_comment(self):
+        self.model_replies = [tool_response("nit", [{"path": "a.py", "line": 3, "body": "nit"}])]
+        self.run_main()
+        c = self.check()
+        self.assertEqual((c["status"], c["conclusion"]), ("completed", "success"))
+
+    def test_check_passes_on_approve(self):
+        self.model_replies = [tool_response("fine", [], verdict="approve")]
+        self.run_main(ALLOW_VERDICTS="true")
+        self.assertEqual((self.check()["conclusion"], self.check()["output"]["title"]), ("success", "Approved"))
+
+    def test_check_fails_on_a_change_request(self):
+        self.model_replies = [tool_response("bug", [{"path": "a.py", "line": 3, "body": "breaks"}],
+                                            verdict="request_changes")]
+        self.run_main(ALLOW_VERDICTS="true")
+        self.assertEqual((self.check()["conclusion"], self.check()["output"]["title"]), ("failure", "Changes requested"))
+
+    def test_check_fails_on_a_refused_change_request(self):
+        # GitHub refused REQUEST_CHANGES, so it was posted as a COMMENT; the
+        # check still reflects the verdict the review reached.
+        self.refuse_verdicts = True
+        self.model_replies = [tool_response("bug", [{"path": "a.py", "line": 3, "body": "breaks"}],
+                                            verdict="request_changes")]
+        self.run_main(ALLOW_VERDICTS="true")
+        self.assertEqual(self.posts[0]["event"], "COMMENT")
+        self.assertEqual(self.check()["conclusion"], "failure")
+
+    def test_check_fails_when_not_reviewed(self):
+        self.model_replies = [review.HTTPFailure(503, "busy")] * 3
+        with self.assertRaises(review.HTTPFailure):
+            self.run_main()
+        c = self.check()
+        self.assertEqual((c["conclusion"], c["output"]["title"]), ("failure", "Not reviewed"))
+        self.assertIn("503", c["output"]["summary"])
+
+    def test_review_goes_ahead_without_check_permission(self):
+        self.refuse_checks = True
+        self.model_replies = [tool_response("fine", [])]
+        self.run_main()
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.checks, {})
 
     def test_422_falls_back_to_body(self):
         self.reject_inline = True

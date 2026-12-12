@@ -104,7 +104,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # An installation token for this repo only, with only what a review
-      # needs. Revoked when the job ends.
+      # needs: read the code, post the review, and post the "LLM review"
+      # check. Revoked when the job ends.
       - name: Get a token for the review App
         id: token
         if: steps.app.outputs.present == 'true'
@@ -114,6 +115,7 @@ jobs:
           private-key: ${{ steps.app.outputs.private-key }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+          permission-checks: write
           permission-contents: read
           permission-pull-requests: write
 
