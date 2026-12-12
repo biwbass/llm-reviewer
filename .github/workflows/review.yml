@@ -2,8 +2,8 @@
 # examples/caller.yml: on pull_request, `uses:` this file.
 #
 # It runs on the llm-reviewer scale set (homelab-infra
-# apps/arc-runners-llm-reviewer), whose pods carry LLM_ROUTER_KEY and can
-# reach the LLM router. The script is checked out from this repo each run,
+# apps/arc-runners-llm-reviewer), whose pods carry LLM_ROUTER_KEY and the
+# review App's credential, and can reach the LLM router. The script is checked out from this repo each run,
 # and setup-python provides the interpreter, so the run doesn't depend on
 # what the runner image ships.
 name: LLM review
@@ -57,9 +57,49 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The review is posted as the llm-review GitHub App. Its Client ID and
+      # private key are in the runner pod's environment (REVIEW_APP_*, from
+      # OpenBao), which action inputs can't read directly, so this step hands
+      # them on as masked outputs. Without them the review falls back to
+      # github-actions[bot].
+      - name: Read the review App credential
+        id: app
+        shell: bash
+        run: |
+          if [ -z "${REVIEW_APP_CLIENT_ID:-}" ] || [ -z "${REVIEW_APP_PRIVATE_KEY:-}" ]; then
+            echo "::warning::REVIEW_APP_CLIENT_ID or REVIEW_APP_PRIVATE_KEY is not set on this runner; posting as github-actions[bot]"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::add-mask::$line"
+          done <<< "$REVIEW_APP_PRIVATE_KEY"
+          delim="KEY_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          {
+            echo "present=true"
+            echo "client-id=$REVIEW_APP_CLIENT_ID"
+            echo "private-key<<$delim"
+            printf '%s\n' "$REVIEW_APP_PRIVATE_KEY"
+            echo "$delim"
+          } >> "$GITHUB_OUTPUT"
+
+      # An installation token for this repo only, with only what a review
+      # needs. Revoked when the job ends.
+      - name: Get a token for the review App
+        id: token
+        if: steps.app.outputs.present == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ steps.app.outputs.client-id }}
+          private-key: ${{ steps.app.outputs.private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: write
+
       - name: Review
         env:
-          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ steps.token.outputs.token || github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LLM_MODEL: ${{ inputs.model }}
           MAX_PROMPT_CHARS: ${{ inputs.max-prompt-chars }}

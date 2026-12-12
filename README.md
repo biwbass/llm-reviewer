@@ -15,7 +15,8 @@ client `reviewer`. Tracked in
 
 Copy [`examples/caller.yml`](examples/caller.yml) to
 `.github/workflows/llm-review.yml` in that repo. That's all: the job runs on
-the `llm-reviewer` runners, which have the router key.
+the `llm-reviewer` runners, which have the router key and the App's
+credential, and the App is installed on every repo in the org.
 
 The workflow skips drafts and PRs from forks. A fork's token can't post a
 review, and fork code shouldn't run on a self-hosted runner. Keep the org's
@@ -24,8 +25,8 @@ could edit the caller workflow itself.
 
 ## What it does
 
-1. Reads the PR and its changed files from the GitHub API, using the job's
-   `GITHUB_TOKEN`. It never checks out the PR's code.
+1. Reads the PR and its changed files from the GitHub API. It never checks
+   out the PR's code.
 2. Skips lockfiles, generated and vendored files, deleted files and binaries.
    It names the skipped files in the review.
 3. Numbers each diff line by its line in the new file, and sends the diff to
@@ -39,6 +40,24 @@ could edit the caller workflow itself.
 
 A new push to the PR cancels the review still running for the old head
 (`concurrency: review-<PR number>`).
+
+## Who posts the review
+
+The **`llm-review-biwbass`** GitHub App, so reviews come from the App rather
+than `github-actions[bot]`. Each run mints an installation token with
+`actions/create-github-app-token`, scoped to the PR's repo only, with
+`contents: read` and `pull-requests: write`, and revoked when the job ends.
+
+The App's Client ID and private key are in the runner pods' environment
+(`REVIEW_APP_CLIENT_ID`, `REVIEW_APP_PRIVATE_KEY`), from OpenBao at
+`secret/llm-reviewer/review-app`. If they're missing, the run logs a warning
+and posts as `github-actions[bot]` with the job's own token.
+
+The App is separate from `review-runner-biwbass`, which registers the runner
+scale set: that one can manage the org's self-hosted runners, and its key has
+no business on a runner pod. Setup is in homelab-infra's
+`apps/llm-reviewer/README.md`. It's installed org-wide, on all
+repositories.
 
 ## The model and the GPU
 
@@ -59,6 +78,7 @@ Reviewer traffic shows as `client="reviewer"` on the LLM Router dashboard.
 | Variable | Default | |
 |---|---|---|
 | `LLM_ROUTER_KEY` | (required) | set on the runner pods, from OpenBao `secret/llm-reviewer/router-key` |
+| `REVIEW_APP_CLIENT_ID`, `REVIEW_APP_PRIVATE_KEY` | (optional) | set on the runner pods, from OpenBao `secret/llm-reviewer/review-app`; read by the workflow, not the script |
 | `LLM_BASE_URL` | the router, above | |
 | `LLM_MODEL` | `coder` | workflow input `model` |
 | `LLM_TIMEOUT` | `1000` | seconds per request |
@@ -89,5 +109,3 @@ python3 -m unittest discover -s tests
 - **Comment-only for now.** It isn't a required check. Judge the reviews on
   real PRs first, then decide on branch protection and what happens when the
   GPU is asleep or the reviewer is unreachable.
-- Reviews post as `github-actions[bot]`. Posting as the reviewer GitHub App
-  instead would need its private key on the runner.
