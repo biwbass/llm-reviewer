@@ -102,12 +102,16 @@ budget adds roughly a minute per review.
 
 ## Verdicts
 
-Off by default, so every review is a `COMMENT`. A repo turns them on in its
-caller:
+The workflow input `verdicts` defaults to off, so a caller that doesn't set
+it gets `COMMENT` reviews only. `examples/caller.yml`, biwbass/dev-template
+and the biwbass/.github workflow template all set it, so a repo that copies
+one of them starts with verdicts on. Remove the line for comment-only
+reviews. In a caller:
 
 ```yaml
-    uses: biwbass/llm-reviewer/.github/workflows/review.yml@main
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@adf4f307d6c8c6f4c00fe62556aee8237af51871 # v1.0.0
     with:
+      reviewer-ref: adf4f307d6c8c6f4c00fe62556aee8237af51871 # v1.0.0
       verdicts: true
 ```
 
@@ -129,9 +133,10 @@ anyone else's. If GitHub refuses a verdict, for example "Allow GitHub
 Actions to approve pull requests" is off and the review fell back to
 `github-actions[bot]`, the review is posted as a `COMMENT` with a note.
 
-An approval doesn't merge anything. If a branch rule counts approvals, the
-App's approval counts too, so decide whether you want that before turning
-verdicts on in a protected repo.
+An approval doesn't merge anything, and it doesn't count toward a branch
+rule's "required approving reviews": GitHub only counts reviewers with write
+access, and the App can't write code. A change request blocks a merge only
+through the `LLM review` check (see "Requiring the review").
 
 ## Requiring the review
 
@@ -160,6 +165,26 @@ App so nothing else can post a passing check under the same name:
 Drafts and fork PRs get no review, so no check: they stay blocked until an
 admin overrides. The App's approvals themselves don't count toward
 "required approving reviews", because it has no write access to code.
+
+## Releases and pinning
+
+Callers pin a **tagged release by its commit SHA**, never `@main` or a bare
+tag, and pass the same SHA as `reviewer-ref`:
+
+```yaml
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@<sha> # vX.Y.Z
+    with:
+      reviewer-ref: <sha> # vX.Y.Z
+```
+
+`reviewer-ref` is the ref the script is checked out at. Leave it out and the
+pinned workflow still runs `main`'s script.
+
+To release: merge to `main`, then create a release `vX.Y.Z` on that commit
+(`gh release create vX.Y.Z --target <sha>`). Then bump the SHA and the comment
+in each caller: `examples/caller.yml`, biwbass/dev-template, the workflow
+template in biwbass/.github, and every repo that runs the reviewer. Every
+action inside `review.yml` is pinned the same way.
 
 ## Configuration
 
