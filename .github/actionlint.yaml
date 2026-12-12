@@ -1,3 +1,10 @@
 self-hosted-runner:
   labels:
     - llm-reviewer
+paths:
+  .github/workflows/review.yml:
+    ignore:
+      # actionlint's data for create-github-app-token predates v3, which adds
+      # client-id and deprecates app-id.
+      - 'input "client-id" is not defined in action "actions/create-github-app-token@v3"'
+      - 'missing input "app-id" which is required by action "actions/create-github-app-token@v3"'
