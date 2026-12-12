@@ -1,0 +1,66 @@
+# The reusable reviewer workflow. A repo opts in with a caller like
+# examples/caller.yml: on pull_request, `uses:` this file.
+#
+# It runs on the llm-reviewer scale set (homelab-infra
+# apps/arc-runners-llm-reviewer), whose pods carry LLM_ROUTER_KEY and can
+# reach the LLM router. The script is checked out from this repo each run;
+# nothing is installed on the runner.
+name: LLM review
+
+on:
+  workflow_call:
+    inputs:
+      reviewer-ref:
+        description: Ref of biwbass/llm-reviewer to run the script from.
+        type: string
+        default: main
+      model:
+        description: Router model name.
+        type: string
+        default: coder
+      max-prompt-chars:
+        description: Diff characters per model request.
+        type: number
+        default: 240000
+
+jobs:
+  review:
+    # Not drafts, and not PRs from forks: a fork's GITHUB_TOKEN can't post a
+    # review, and fork code has no business on a self-hosted runner.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: llm-reviewer
+    permissions:
+      contents: read
+      pull-requests: write
+    # One review per PR at a time: a new push cancels the review of the old
+    # head. Concurrency groups are per repo, so PR numbers can't collide.
+    concurrency:
+      group: review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # A wake from host-off is about 3.5 min, and each request may wait up to
+    # ~17 min with retries; large PRs take several requests.
+    timeout-minutes: 90
+    steps:
+      - name: Check out the reviewer
+        uses: actions/checkout@v4
+        with:
+          repository: biwbass/llm-reviewer
+          ref: ${{ inputs.reviewer-ref }}
+          path: .llm-reviewer
+          persist-credentials: false
+
+      - name: Review
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LLM_MODEL: ${{ inputs.model }}
+          MAX_PROMPT_CHARS: ${{ inputs.max-prompt-chars }}
+          # LLM_ROUTER_KEY comes from the runner pod's environment.
+        run: |
+          if [ -z "${LLM_ROUTER_KEY:-}" ]; then
+            echo "::error::LLM_ROUTER_KEY is not set on this runner (see the README)"
+            exit 1
+          fi
+          python3 .llm-reviewer/reviewer/review.py
