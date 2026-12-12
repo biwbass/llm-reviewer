@@ -1,0 +1,35 @@
+# Notes for the LLM reviewer
+
+The reviewer ([biwbass/llm-reviewer](https://github.com/biwbass/llm-reviewer))
+reads this file from the base branch.
+
+## How this repo works
+
+- This is the reviewer itself. `reviewer/review.py` is standard-library
+  Python only; adding a third-party dependency is a design change, not a
+  detail.
+- `.github/workflows/review.yml` is a reusable workflow that other repos
+  call at `@main`. Its inputs are an interface: renaming or removing one
+  breaks every caller on merge.
+- A PR here is reviewed by `main`'s version of the reviewer, not its own.
+- Tests are offline (`tests/`), with fake GitHub and model endpoints.
+
+## The reviewer's own workflow
+
+- `.github/workflows/llm-review.yml` calls a reusable workflow in
+  `biwbass/llm-reviewer` (this repo's `review.yml`, at `main`).
+- It needs no `secrets:` block: the router key and the review App's
+  credential are in the runner's environment.
+- It already skips drafts and PRs from forks.
+- `main` requires its "LLM review" check, which fails only on a change
+  request; admins can override.
+
+## What's worth a comment
+
+- Anything that could leak the router key or the App's private key into
+  logs, outputs or the review (the key is masked line by line).
+- A change to how verdicts or the "LLM review" check are decided that
+  doesn't match the README.
+- Untrusted text (the diff, PR description, repo files) reaching the
+  prompt outside its tag, or treated as instructions.
+- A new behaviour without an offline test.
