@@ -225,7 +225,14 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(sent["model"], "coder")
         self.assertEqual(sent["tool_choice"], "required")
         self.assertIn("     3 + import re", sent["messages"][1]["content"])
-        self.assertNotIn("yarn.lock", sent["messages"][1]["content"])
+        self.assertNotIn("### yarn.lock", sent["messages"][1]["content"])
+
+    def test_model_is_told_which_files_were_skipped(self):
+        self.model_replies = [tool_response("ok", [])]
+        self.run_main()
+        prompt = self.prompt()
+        self.assertIn("Also changed, not shown here:\n- yarn.lock (lockfile)\n- old.py (deleted)", prompt)
+        self.assertNotIn("+b", prompt.split("<diff>")[1])  # yarn.lock's diff stays out
 
     def test_guidance_comes_from_the_base_commit(self):
         self.model_replies = [tool_response("ok", [])]
