@@ -1,7 +1,10 @@
+import contextlib
+import io
 import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 import urllib.parse
 from unittest import mock
@@ -19,10 +22,13 @@ PATCH = """@@ -1,4 +1,5 @@
 \\ No newline at end of file"""
 
 
-def tool_response(summary, comments, verdict="comment"):
+def tool_response(summary, comments, verdict="comment", unverified=None):
+    args = {"summary": summary, "comments": comments, "verdict": verdict}
+    if unverified is not None:
+        args["unverified"] = unverified
     return {"choices": [{"message": {"tool_calls": [{"function": {
         "name": "submit_review",
-        "arguments": json.dumps({"summary": summary, "comments": comments, "verdict": verdict}),
+        "arguments": json.dumps(args),
     }}]}}]}
 
 
@@ -62,8 +68,16 @@ class Chunking(unittest.TestCase):
 class ParseReview(unittest.TestCase):
     def test_tool_call(self):
         r = review.parse_review(tool_response("ok", [{"path": "a.py", "line": "3", "body": "bug"}]))
-        self.assertEqual(r, {"summary": "ok", "comments": [{"path": "a.py", "line": 3, "body": "bug"}],
+        self.assertEqual(r, {"summary": "ok", "unverified": [],
+                             "comments": [{"path": "a.py", "line": 3, "title": "", "body": "bug"}],
                              "verdict": "comment"})
+
+    def test_titles_and_unverified(self):
+        r = review.parse_review(tool_response(
+            "ok", [{"path": "a.py", "line": 3, "title": " Unused\n  import. ", "body": "bug"}],
+            unverified=["the chart default", " ", "the node label"]))
+        self.assertEqual(r["comments"][0]["title"], "Unused import")
+        self.assertEqual(r["unverified"], ["the chart default", "the node label"])
 
     def test_unknown_verdict_is_comment(self):
         r = review.parse_review(tool_response("ok", [], verdict="merge it"))
@@ -75,7 +89,8 @@ class ParseReview(unittest.TestCase):
 
     def test_plain_text(self):
         resp = {"choices": [{"message": {"content": "Looks fine."}}]}
-        self.assertEqual(review.parse_review(resp), {"summary": "Looks fine.", "comments": [], "verdict": "comment"})
+        self.assertEqual(review.parse_review(resp), {"summary": "Looks fine.", "unverified": [], "comments": [],
+                                                     "verdict": "comment"})
 
     def test_bad_comments_dropped(self):
         r = review.parse_review(tool_response("s", [{"path": "a"}, {"path": "a", "line": "x", "body": "b"}]))
@@ -101,10 +116,38 @@ class BuildReview(unittest.TestCase):
         self.assertIn("`yarn.lock` (lockfile)", body)
         self.assertNotIn("@someone", body)
 
+    def test_layout(self):
+        reviews = [
+            {"summary": "Bumps the image.", "verdict": "request_changes", "unverified": ["the digest"], "comments": [
+                {"path": "a.py", "line": 2, "title": "Wrong tag", "body": "The tag is old.\n\nFix: use v2."},
+                {"path": "a.py", "line": 9, "title": "Stale README", "body": "Says v1."},
+            ]},
+            {"summary": "Second part.", "verdict": "comment", "unverified": ["the digest", "the node label"],
+             "comments": [{"path": "b.py", "line": 1, "title": "", "body": "No title here. More detail."}]},
+        ]
+        body, placed, event = review.build_review(dict(CFG, allow_verdicts=True), reviews,
+                                                  {"a.py": {2}, "b.py": {1}}, 2, [], 2)
+        self.assertEqual(event, "REQUEST_CHANGES")
+        self.assertEqual(placed[0]["body"], "**Wrong tag**\n\nThe tag is old.\n\nFix: use v2.")
+        self.assertEqual(placed[1]["body"], "No title here. More detail.")
+        self.assertIn("**Changes requested** · 3 comments · 2 things it couldn't verify", body)
+        self.assertIn("Bumps the image.\n\nSecond part.", body)
+        self.assertIn("### Comments\n\n- `a.py:2`: Wrong tag\n- `b.py:1`: No title here.", body)
+        self.assertIn("### Not placed inline\n\n- `a.py:9` _(line not in the diff)_: **Stale README**\n\n  Says v1.",
+                      body)
+        self.assertIn("### Couldn't verify\n\n- the digest\n- the node label\n", body)
+
+    def test_headline_without_verdicts(self):
+        body, _, _ = review.build_review(CFG, [{"summary": "Fine.", "comments": []}], {}, 1, [], 1)
+        self.assertIn("**Nothing to raise**", body)
+        self.assertNotIn("###", body)
+
     def test_comment_cap(self):
         reviews = [{"summary": "s", "comments": [{"path": "a", "line": 1, "body": str(i)} for i in range(5)]}]
         _, placed, _ = review.build_review(dict(CFG, max_comments=2), reviews, {"a": {1}}, 1, [], 1)
         self.assertEqual(len(placed), 2)
+        body, _, _ = review.build_review(dict(CFG, max_comments=2), reviews, {"a": {1}}, 1, [], 1)
+        self.assertIn("`a:1` _(over the limit of 2 inline comments)_: 2", body)
 
 
 class Verdict(unittest.TestCase):
@@ -404,12 +447,102 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.checks, {})
 
+    def run_logged(self, **env):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.run_main(**env)
+        return err.getvalue()
+
+    def test_log_shows_files_placement_and_the_review(self):
+        self.model_replies = [tool_response("One bug.", [
+            {"path": "a.py", "line": 3, "title": "Unused import", "body": "re unused"},
+            {"path": "a.py", "line": 99, "title": "Off the diff", "body": "x"},
+        ], unverified=["the caller"])]
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
+        self.assertIn("::group::Changed files (4)", out)
+        self.assertIn("skip    yarn.lock (modified, +0 -0): lockfile", out)
+        self.assertIn("review  a.py (modified, +0 -0), 5 commentable lines", out)
+        self.assertIn("  - a.py:3: Unused import", out)
+        self.assertIn("  - the caller", out)
+        self.assertIn("inline: a.py:3", out)
+        self.assertIn("in the body: a.py:99 (line not in the diff)", out)
+        self.assertIn("finish_reason=None", out)
+        self.assertNotIn("<diff>", out)  # the prompt only with debug on
+        self.assertNotIn("Bearer", out)
+
+    def test_stats_annotation(self):
+        reply = tool_response("s", [
+            {"path": "a.py", "line": 3, "title": "t", "body": "x"},
+            {"path": "a.py", "line": 99, "title": "t", "body": "y"},
+        ], unverified=["u"])
+        reply["usage"] = {"prompt_tokens": 1200, "completion_tokens": 80}
+        self.model_replies = [review.HTTPFailure(504, "gateway"), reply]
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
+        line = next(l for l in out.splitlines() if l.startswith("::notice "))
+        self.assertTrue(line.startswith("::notice title=LLM review%3A Reviewed::"), line)
+        self.assertIn("2 comments (1 inline, 1 in the body), 1 couldn't verify%0A", line)
+        self.assertIn("2 files reviewed, 2 skipped, 1 read in full%0A", line)
+        self.assertIn("1,200 tokens in, 80 out, 1 retry", line)
+
+    def test_failure_annotation(self):
+        self.model_replies = [review.HTTPFailure(401, "bad key")]
+        err = io.StringIO()
+        with mock.patch.object(review, "IN_ACTIONS", True), contextlib.redirect_stderr(err):
+            with self.assertRaises(review.HTTPFailure):
+                self.run_main()
+        self.assertIn("::error title=LLM review failed::HTTPFailure%3A HTTP 401", err.getvalue().replace(": HTTP", "%3A HTTP"))
+
+    def test_untrusted_text_cannot_issue_commands(self):
+        self.model_replies = [tool_response("fine\n::error::forged", [])]
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
+        lines = out.splitlines()
+        forged = lines.index("::error::forged")
+        stop = max(i for i, l in enumerate(lines[:forged]) if l.startswith("::stop-commands::"))
+        token = lines[stop].split("::")[2]
+        self.assertEqual(len(token), 32)
+        self.assertIn(f"::{token}::", lines[forged:])
+
+    def test_model_fields_cannot_issue_commands(self):
+        self.model_replies = [tool_response("s", [
+            {"path": "a.py\n::error::path", "line": 3, "title": "t", "body": "x"},
+        ], unverified=["u\n  ::stop-commands::abc"])]
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
+        body_start = out.index("::group::Review body")
+        outside = out[:body_start].splitlines()
+        self.assertFalse([l for l in outside if l.lstrip().startswith(("::error::path", "::stop-commands::abc"))])
+        self.assertIn(">   ::stop-commands::abc", outside)
+        self.assertIn("> ::error::path:3: t", outside)
+
+    def test_debug_logs_the_prompt(self):
+        self.model_replies = [tool_response("fine", [])]
+        out = self.run_logged(RUNNER_DEBUG="1")
+        self.assertIn("<diff>", out)
+        self.assertIn("Raw model reply (debug)", out)
+
+    def test_job_summary(self):
+        self.model_replies = [tool_response("fine", [])]
+        with tempfile.NamedTemporaryFile("r", suffix=".md") as f:
+            self.run_logged(GITHUB_STEP_SUMMARY=f.name)
+            text = f.read()
+        self.assertIn("## LLM review of #7", text)
+        self.assertIn("| Files | 2 reviewed, 2 skipped, 1 read in full |", text)
+        self.assertIn("<summary>The review</summary>", text)
+
     def test_422_falls_back_to_body(self):
         self.reject_inline = True
         self.model_replies = [tool_response("s", [{"path": "a.py", "line": 2, "body": "x"}])]
-        self.run_main()
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
         self.assertEqual(self.posts[0]["comments"], [])
+        self.assertIn("### Inline comments", self.posts[0]["body"])
+        self.assertIn("1 comment (0 inline, 1 in the body)", out.replace("%0A", "\n"))
         self.assertIn("`a.py:2`: x", self.posts[0]["body"])
+        self.assertLess(self.posts[0]["body"].index("`a.py:2`: x"),
+                        self.posts[0]["body"].index("About this review"))
 
 
 if __name__ == "__main__":

@@ -30,14 +30,17 @@ could edit the caller workflow itself.
 2. Skips lockfiles, generated and vendored files, deleted files and binaries.
    It names the skipped files in the review.
 3. Numbers each diff line by its line in the new file, and sends the diff to
-   `coder` with a `submit_review` tool: a summary plus `{path, line, body}`
-   comments, together with the repo's guidance and the changed files in full
-   (see "Context" below). A PR that fits in `MAX_PROMPT_CHARS` (240,000 by
+   `coder` with a `submit_review` tool: a short summary, a list of things it
+   couldn't verify, and `{path, line, title, body}` comments, together with
+   the repo's guidance and the changed files in full (see "Context" below). A PR that fits in `MAX_PROMPT_CHARS` (240,000 by
    default, about 70K tokens) goes in one request; a larger one is split by
    file, and a single file over the limit is truncated.
 4. Posts **one** review: a `COMMENT`, or with `verdicts: true` an `APPROVE`
    or `REQUEST_CHANGES` (see "Verdicts" below). Comments on lines outside the
-   diff go in the review body instead. `@`
+   diff go in the review body instead. The body opens with the verdict and
+   counts, then the summary, a list of the comments by file and line, and
+   what the model couldn't verify. Each inline comment starts with its title
+   in bold. `@`
    mentions in the model's output are defanged, so it can't ping anyone.
 
 A new push to the PR cancels the review still running for the old head
