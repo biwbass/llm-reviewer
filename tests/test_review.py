@@ -19,10 +19,13 @@ PATCH = """@@ -1,4 +1,5 @@
 \\ No newline at end of file"""
 
 
-def tool_response(summary, comments, verdict="comment"):
+def tool_response(summary, comments, verdict="comment", unverified=None):
+    args = {"summary": summary, "comments": comments, "verdict": verdict}
+    if unverified is not None:
+        args["unverified"] = unverified
     return {"choices": [{"message": {"tool_calls": [{"function": {
         "name": "submit_review",
-        "arguments": json.dumps({"summary": summary, "comments": comments, "verdict": verdict}),
+        "arguments": json.dumps(args),
     }}]}}]}
 
 
@@ -62,8 +65,16 @@ class Chunking(unittest.TestCase):
 class ParseReview(unittest.TestCase):
     def test_tool_call(self):
         r = review.parse_review(tool_response("ok", [{"path": "a.py", "line": "3", "body": "bug"}]))
-        self.assertEqual(r, {"summary": "ok", "comments": [{"path": "a.py", "line": 3, "body": "bug"}],
+        self.assertEqual(r, {"summary": "ok", "unverified": [],
+                             "comments": [{"path": "a.py", "line": 3, "title": "", "body": "bug"}],
                              "verdict": "comment"})
+
+    def test_titles_and_unverified(self):
+        r = review.parse_review(tool_response(
+            "ok", [{"path": "a.py", "line": 3, "title": " Unused import. ", "body": "bug"}],
+            unverified=["the chart default", " ", "the node label"]))
+        self.assertEqual(r["comments"][0]["title"], "Unused import")
+        self.assertEqual(r["unverified"], ["the chart default", "the node label"])
 
     def test_unknown_verdict_is_comment(self):
         r = review.parse_review(tool_response("ok", [], verdict="merge it"))
@@ -75,7 +86,8 @@ class ParseReview(unittest.TestCase):
 
     def test_plain_text(self):
         resp = {"choices": [{"message": {"content": "Looks fine."}}]}
-        self.assertEqual(review.parse_review(resp), {"summary": "Looks fine.", "comments": [], "verdict": "comment"})
+        self.assertEqual(review.parse_review(resp), {"summary": "Looks fine.", "unverified": [], "comments": [],
+                                                     "verdict": "comment"})
 
     def test_bad_comments_dropped(self):
         r = review.parse_review(tool_response("s", [{"path": "a"}, {"path": "a", "line": "x", "body": "b"}]))
@@ -100,6 +112,31 @@ class BuildReview(unittest.TestCase):
         self.assertIn("`nope.py:1`", body)
         self.assertIn("`yarn.lock` (lockfile)", body)
         self.assertNotIn("@someone", body)
+
+    def test_layout(self):
+        reviews = [
+            {"summary": "Bumps the image.", "verdict": "request_changes", "unverified": ["the digest"], "comments": [
+                {"path": "a.py", "line": 2, "title": "Wrong tag", "body": "The tag is old.\n\nFix: use v2."},
+                {"path": "a.py", "line": 9, "title": "Stale README", "body": "Says v1."},
+            ]},
+            {"summary": "Second part.", "verdict": "comment", "unverified": ["the digest", "the node label"],
+             "comments": [{"path": "b.py", "line": 1, "title": "", "body": "No title here. More detail."}]},
+        ]
+        body, placed, event = review.build_review(dict(CFG, allow_verdicts=True), reviews,
+                                                  {"a.py": {2}, "b.py": {1}}, 2, [], 2)
+        self.assertEqual(event, "REQUEST_CHANGES")
+        self.assertEqual(placed[0]["body"], "**Wrong tag**\n\nThe tag is old.\n\nFix: use v2.")
+        self.assertEqual(placed[1]["body"], "No title here. More detail.")
+        self.assertIn("**Changes requested** · 3 comments · 2 things it couldn't verify", body)
+        self.assertIn("Bumps the image.\n\nSecond part.", body)
+        self.assertIn("### Comments\n\n- `a.py:2`: Wrong tag\n- `b.py:1`: No title here.", body)
+        self.assertIn("### Not on the diff\n\n- `a.py:9`: **Stale README**\n\n  Says v1.", body)
+        self.assertIn("### Couldn't verify\n\n- the digest\n- the node label\n", body)
+
+    def test_headline_without_verdicts(self):
+        body, _, _ = review.build_review(CFG, [{"summary": "Fine.", "comments": []}], {}, 1, [], 1)
+        self.assertIn("**Nothing to raise**", body)
+        self.assertNotIn("###", body)
 
     def test_comment_cap(self):
         reviews = [{"summary": "s", "comments": [{"path": "a", "line": 1, "body": str(i)} for i in range(5)]}]
@@ -409,7 +446,10 @@ class EndToEnd(unittest.TestCase):
         self.model_replies = [tool_response("s", [{"path": "a.py", "line": 2, "body": "x"}])]
         self.run_main()
         self.assertEqual(self.posts[0]["comments"], [])
+        self.assertIn("### Inline comments", self.posts[0]["body"])
         self.assertIn("`a.py:2`: x", self.posts[0]["body"])
+        self.assertLess(self.posts[0]["body"].index("`a.py:2`: x"),
+                        self.posts[0]["body"].index("About this review"))
 
 
 if __name__ == "__main__":
