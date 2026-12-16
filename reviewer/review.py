@@ -22,6 +22,11 @@ the environment:
                       otherwise it is always a COMMENT
   DRY_RUN             if set, print the review instead of posting it
 
+The log goes to stderr, in collapsible groups when run in GitHub Actions.
+Re-running a job with debug logging on (RUNNER_DEBUG=1) also logs each
+prompt and the model's raw reply. If GITHUB_STEP_SUMMARY is set, the run's
+figures and the posted review go to the job summary.
+
 Each run also posts an "LLM review" check run on the PR's head commit, if
 the token may (checks: write). It passes unless the review requests changes,
 and fails if the review couldn't be done, so a repo can require it.
@@ -169,6 +174,50 @@ REVIEW_TOOL = {
 
 def log(msg):
     print(msg, file=sys.stderr, flush=True)
+
+
+IN_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
+
+
+def debug_on():
+    return os.environ.get("RUNNER_DEBUG") == "1"
+
+
+class group:
+    """A collapsible section of the Actions log; a plain heading elsewhere."""
+
+    def __init__(self, title):
+        self.title = title
+
+    def __enter__(self):
+        log(f"::group::{self.title}" if IN_ACTIONS else f"== {self.title}")
+        return self
+
+    def __exit__(self, *exc):
+        if IN_ACTIONS:
+            log("::endgroup::")
+        return False
+
+
+def indent(text, by="    "):
+    return "\n".join(by + line for line in str(text).split("\n"))
+
+
+def approx_tokens(chars):
+    """A rough token count for the log: about 3.5 characters a token."""
+    return round(chars / 3.5)
+
+
+def step_summary(lines):
+    """Append Markdown to the Actions job summary, if there is one."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+    except OSError as e:
+        log(f"couldn't write the job summary: {e}")
 
 
 # --- HTTP ------------------------------------------------------------------
@@ -400,22 +449,77 @@ def ask_model(cfg, user, index, total):
     }
     headers = {"Authorization": f"Bearer {cfg['key']}", "User-Agent": "llm-reviewer"}
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
+    size = len(SYSTEM_PROMPT) + len(user)
+    log(f"prompt: {size:,} chars (~{approx_tokens(size):,} tokens), system prompt included")
+    if debug_on():
+        with group(f"Prompt, part {index}/{total} (debug)"):
+            log(user)
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         started = time.monotonic()
+        log(f"asking {cfg['model']} (attempt {attempt}/{RETRY_ATTEMPTS}, timeout {cfg['timeout']:.0f}s); "
+            "a sleeping GPU host takes about 3.5 min to wake")
         try:
             resp = http_json("POST", url, headers, body, timeout=cfg["timeout"])
             log(f"model answered part {index}/{total} in {time.monotonic() - started:.0f}s")
+            log_response(resp)
             return parse_review(resp)
         except HTTPFailure as e:
+            elapsed = time.monotonic() - started
             if e.status not in RETRY_STATUSES or attempt == RETRY_ATTEMPTS:
+                log(f"model returned {e.status} after {elapsed:.0f}s; giving up: {e.body[:500]}")
                 raise
-            log(f"model returned {e.status} (attempt {attempt}), retrying")
+            log(f"model returned {e.status} after {elapsed:.0f}s: {e.body[:300]}")
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            elapsed = time.monotonic() - started
             if attempt == RETRY_ATTEMPTS:
+                log(f"model request failed after {elapsed:.0f}s; giving up: {e}")
                 raise
-            log(f"model request failed: {e} (attempt {attempt}), retrying")
-        time.sleep(RETRY_BACKOFF_S * attempt)
+            log(f"model request failed after {elapsed:.0f}s: {e}")
+        wait = RETRY_BACKOFF_S * attempt
+        log(f"retrying in {wait}s")
+        time.sleep(wait)
     raise AssertionError("unreachable")
+
+
+def log_response(resp):
+    """What the model said about itself: tokens, speed and how it stopped."""
+    choice = (resp.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    calls = [((c.get("function") or {}).get("name") or "?") for c in msg.get("tool_calls") or []]
+    parts = [f"finish_reason={choice.get('finish_reason')}",
+             f"tool calls: {', '.join(calls) or 'none'}"]
+    if resp.get("model"):
+        parts.insert(0, f"served by {resp['model']}")
+    usage = resp.get("usage") or {}
+    if usage:
+        parts.append(f"tokens: {usage.get('prompt_tokens', '?')} in, {usage.get('completion_tokens', '?')} out")
+    timings = resp.get("timings") or {}  # llama-server's own figures
+    if timings.get("predicted_per_second"):
+        parts.append(f"{timings['predicted_per_second']:.1f} tok/s generating")
+    if timings.get("prompt_per_second"):
+        parts.append(f"{timings['prompt_per_second']:.0f} tok/s reading")
+    log("model: " + "; ".join(parts))
+    if choice.get("finish_reason") == "length":
+        log("::warning::the model hit max_tokens; its review may be cut short" if IN_ACTIONS
+            else "warning: the model hit max_tokens; its review may be cut short")
+    if not calls:
+        log("the model didn't call submit_review; reading its reply as text")
+    if debug_on():
+        with group("Raw model reply (debug)"):
+            log(json.dumps(msg, indent=2)[:200000])
+
+
+def log_part_review(r):
+    """One part's review, as the model returned it."""
+    log(f"verdict: {r['verdict']}")
+    log("summary:")
+    log(indent(r["summary"] or "(none)"))
+    log(f"comments: {len(r['comments'])}")
+    for c in r["comments"]:
+        log(f"  - {c['path']}:{c['line']}: {c.get('title') or '(no title)'}")
+    log(f"couldn't verify: {len(r.get('unverified') or [])}")
+    for u in r.get("unverified") or []:
+        log(f"  - {u}")
 
 
 def parse_review(resp):
@@ -482,6 +586,8 @@ def review_event(cfg, reviews, n_comments, complete):
     if not cfg["allow_verdicts"]:
         return "COMMENT"
     verdicts = [r.get("verdict", "comment") for r in reviews]
+    log(f"verdicts by part: {', '.join(verdicts) or 'none'}; {n_comments} comment(s); "
+        f"whole diff seen: {'yes' if complete else 'no'}")
     if "request_changes" in verdicts:
         return "REQUEST_CHANGES" if n_comments else "COMMENT"
     if verdicts and all(v == "approve" for v in verdicts) and not n_comments and complete:
@@ -544,13 +650,23 @@ def build_review(cfg, reviews, commentable, reviewed, skipped, parts, guidance_f
     placed, kept, unplaced = [], [], []
     for r in reviews:
         for c in r["comments"]:
+            where = f"{c['path']}:{c['line']}"
             if not c["body"]:
+                log(f"dropped {where}: empty body")
                 continue
-            if c["line"] in commentable.get(c["path"], set()) and len(placed) < cfg["max_comments"]:
+            if c["path"] not in commentable:
+                why = "the file isn't in the reviewed diff"
+            elif c["line"] not in commentable[c["path"]]:
+                why = "the line isn't part of the diff"
+            elif len(placed) >= cfg["max_comments"]:
+                why = f"over MAX_COMMENTS ({cfg['max_comments']})"
+            else:
                 placed.append({"path": c["path"], "line": c["line"], "side": "RIGHT", "body": defang(inline_body(c))})
                 kept.append(c)
-            else:
-                unplaced.append(c)
+                log(f"inline: {where}")
+                continue
+            unplaced.append(c)
+            log(f"in the body: {where} ({why})")
     unverified = []
     for r in reviews:
         for u in r.get("unverified") or []:
@@ -740,7 +856,18 @@ def list_files(cfg):
 
 def main():
     cfg = config()
+    started = time.monotonic()
     pr = github("GET", f"/repos/{cfg['repo']}/pulls/{cfg['pr']}", cfg["token"])
+    with group("Setup"):
+        log(f"PR: {cfg['repo']}#{cfg['pr']}: {pr.get('title', '')}")
+        log(f"head {pr['head']['sha'][:12]}, base {pr['base']['sha'][:12]}"
+            + (f" ({pr['base'].get('ref')})" if pr["base"].get("ref") else ""))
+        log(f"model: {cfg['model']} at {urllib.parse.urlsplit(cfg['base_url']).netloc}, "
+            f"timeout {cfg['timeout']:.0f}s, {RETRY_ATTEMPTS} attempts")
+        log(f"verdicts: {'on' if cfg['allow_verdicts'] else 'off (always COMMENT)'}"
+            + ("; dry run, nothing will be posted" if cfg["dry_run"] else ""))
+        log(f"budgets: {cfg['budget']:,} prompt chars, {cfg['guidance_budget']:,} guidance chars, "
+            f"{cfg['max_file_chars']:,} chars per context file, {cfg['max_comments']} inline comments")
     check_id = start_check(cfg, pr["head"]["sha"])
     try:
         conclusion, title, summary = review_pr(cfg, pr)
@@ -751,6 +878,7 @@ def main():
                      f"The review couldn't be done: {type(e).__name__}: {str(e)[:2000]}")
         raise
     finish_check(cfg, check_id, conclusion, title, summary)
+    log(f"check: {conclusion} ({title}); done in {time.monotonic() - started:.0f}s")
 
 
 def review_pr(cfg, pr):
@@ -758,18 +886,23 @@ def review_pr(cfg, pr):
     files = list_files(cfg)
 
     blocks, commentable, skipped = [], {}, []
-    for f in files:
-        path, patch = f["filename"], f.get("patch")
-        if f.get("status") == "removed":
-            skipped.append((path, "deleted"))
-            continue
-        why = skip_reason(path, patch)
-        if why:
-            skipped.append((path, why))
-            continue
-        rendered, lines = render_patch(patch)
-        commentable[path] = lines
-        blocks.append((path, file_block(f, rendered)))
+    with group(f"Changed files ({len(files)})"):
+        for f in files:
+            path, patch = f["filename"], f.get("patch")
+            stat = f"{f.get('status', 'modified')}, +{f.get('additions', 0)} -{f.get('deletions', 0)}"
+            if f.get("status") == "removed":
+                skipped.append((path, "deleted"))
+                log(f"skip    {path} ({stat}): deleted")
+                continue
+            why = skip_reason(path, patch)
+            if why:
+                skipped.append((path, why))
+                log(f"skip    {path} ({stat}): {why}")
+                continue
+            rendered, lines = render_patch(patch)
+            commentable[path] = lines
+            blocks.append((path, file_block(f, rendered)))
+            log(f"review  {path} ({stat}), {len(lines)} commentable line{'s' if len(lines) != 1 else ''}")
 
     if not blocks:
         log("nothing to review: every file was skipped")
@@ -777,7 +910,10 @@ def review_pr(cfg, pr):
             f"{p} ({why})" for p, why in skipped) + "."
 
     head_sha, base_sha = pr["head"]["sha"], pr["base"]["sha"]
-    guidance, guidance_files = guidance_text(cfg, base_sha)
+    with group("Guidance"):
+        guidance, guidance_files = guidance_text(cfg, base_sha)
+        log(f"from the base commit: {', '.join(guidance_files) or 'none found'} "
+            f"({len(guidance):,} chars; looked for {', '.join(GUIDANCE_FILES)})")
     files_by_path = {f["filename"]: f for f in files}
 
     # The guidance goes in every request, so the diff gets what's left.
@@ -785,13 +921,21 @@ def review_pr(cfg, pr):
     chunks = chunk_files(blocks, diff_budget)
     log(f"reviewing {len(blocks)} files in {len(chunks)} request(s); skipped {len(skipped)}; "
         f"guidance: {', '.join(guidance_files) or 'none'}")
-    reviews, context_files = [], []
+    reviews, context_files, timings = [], [], []
     for i, chunk in enumerate(chunks, 1):
-        room = cfg["budget"] - len(guidance) - sum(len(t) for _, t in chunk) - 6000
-        context, used = add_context(cfg, chunk, files_by_path, head_sha, room)
-        context_files += used
-        log(f"part {i}/{len(chunks)}: {len(used)} file(s) in full for context")
-        reviews.append(ask_model(cfg, build_prompt(pr, guidance, context, chunk, i, len(chunks), skipped), i, len(chunks)))
+        with group(f"Part {i}/{len(chunks)}: {len(chunk)} file(s)"):
+            diff_chars = sum(len(t) for _, t in chunk)
+            log(f"diff: {diff_chars:,} chars for {', '.join(p for p, _ in chunk)}")
+            room = cfg["budget"] - len(guidance) - diff_chars - 6000
+            context, used = add_context(cfg, chunk, files_by_path, head_sha, room)
+            context_files += used
+            log(f"in full for context: {', '.join(used) or 'none'} "
+                f"({sum(len(b) for b in context):,} chars; {max(room, 0):,} chars of room)")
+            part_started = time.monotonic()
+            r = ask_model(cfg, build_prompt(pr, guidance, context, chunk, i, len(chunks), skipped), i, len(chunks))
+            timings.append(time.monotonic() - part_started)
+            log_part_review(r)
+            reviews.append(r)
     # Approve only what was seen whole: nothing truncated, no file GitHub
     # couldn't diff, and no more than the API lists (3000 files).
     complete = (
@@ -799,12 +943,29 @@ def review_pr(cfg, pr):
         and not any(why.startswith("binary or too large") for _, why in skipped)
         and len(files) < 3000
     )
-    body, comments, event = build_review(cfg, reviews, commentable, len(blocks), skipped, len(chunks),
-                                         guidance_files, context_files, complete)
+    with group("Building the review"):
+        body, comments, event = build_review(cfg, reviews, commentable, len(blocks), skipped, len(chunks),
+                                             guidance_files, context_files, complete)
+        log(f"event: {event}; {len(comments)} inline comment(s)")
+    with group("Review body"):
+        log(body)
     posted = post_review(cfg, head_sha, body, comments, event)
-    log(f"posted a {posted['state'] if posted else event} review with {len(comments)} inline comment(s)")
+    log(f"posted a {posted['state'] if posted else event} review with {len(comments)} inline comment(s)"
+        + (f": {posted['html_url']}" if posted and posted.get("html_url") else ""))
     if posted and posted.get("state") != "CHANGES_REQUESTED":
         dismiss_stale_change_requests(cfg, posted)
+    n_unverified = len({u for r in reviews for u in r.get("unverified") or []})
+    step_summary([
+        f"## LLM review of #{cfg['pr']}", "",
+        "| | |", "|---|---|",
+        f"| Review | {posted['state'] if posted else event}"
+        + (f" ([link]({posted['html_url']}))" if posted and posted.get("html_url") else "") + " |",
+        f"| Model | `{cfg['model']}`, {len(chunks)} request(s), {sum(timings):.0f}s |",
+        f"| Files | {len(blocks)} reviewed, {len(skipped)} skipped, {len(context_files)} read in full |",
+        f"| Comments | {len(comments)} inline, {n_unverified} couldn't verify |",
+        f"| Guidance | {', '.join(f'`{p}`' for p in guidance_files) or 'none'} |",
+        "", "<details><summary>The review</summary>", "", body, "", "</details>", "",
+    ])
     return check_result(event, posted)
 
 

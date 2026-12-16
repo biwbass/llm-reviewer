@@ -1,7 +1,10 @@
+import contextlib
+import io
 import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 import urllib.parse
 from unittest import mock
@@ -440,6 +443,45 @@ class EndToEnd(unittest.TestCase):
         self.run_main()
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.checks, {})
+
+    def run_logged(self, **env):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.run_main(**env)
+        return err.getvalue()
+
+    def test_log_shows_files_placement_and_the_review(self):
+        self.model_replies = [tool_response("One bug.", [
+            {"path": "a.py", "line": 3, "title": "Unused import", "body": "re unused"},
+            {"path": "a.py", "line": 99, "title": "Off the diff", "body": "x"},
+        ], unverified=["the caller"])]
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
+        self.assertIn("::group::Changed files (4)", out)
+        self.assertIn("skip    yarn.lock (modified, +0 -0): lockfile", out)
+        self.assertIn("review  a.py (modified, +0 -0), 5 commentable lines", out)
+        self.assertIn("  - a.py:3: Unused import", out)
+        self.assertIn("  - the caller", out)
+        self.assertIn("inline: a.py:3", out)
+        self.assertIn("in the body: a.py:99 (the line isn't part of the diff)", out)
+        self.assertIn("finish_reason=None", out)
+        self.assertNotIn("<diff>", out)  # the prompt only with debug on
+        self.assertNotIn("Bearer", out)
+
+    def test_debug_logs_the_prompt(self):
+        self.model_replies = [tool_response("fine", [])]
+        out = self.run_logged(RUNNER_DEBUG="1")
+        self.assertIn("<diff>", out)
+        self.assertIn("Raw model reply (debug)", out)
+
+    def test_job_summary(self):
+        self.model_replies = [tool_response("fine", [])]
+        with tempfile.NamedTemporaryFile("r", suffix=".md") as f:
+            self.run_logged(GITHUB_STEP_SUMMARY=f.name)
+            text = f.read()
+        self.assertIn("## LLM review of #7", text)
+        self.assertIn("| Files | 2 reviewed, 2 skipped, 1 read in full |", text)
+        self.assertIn("<summary>The review</summary>", text)
 
     def test_422_falls_back_to_body(self):
         self.reject_inline = True
