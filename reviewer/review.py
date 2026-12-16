@@ -22,7 +22,8 @@ the environment:
                       otherwise it is always a COMMENT
   DRY_RUN             if set, print the review instead of posting it
 
-The log goes to stderr, in collapsible groups when run in GitHub Actions.
+The log goes to stderr, in collapsible groups when run in GitHub Actions,
+where the run's figures also show as an annotation on the run page.
 Re-running a job with debug logging on (RUNNER_DEBUG=1) also logs each
 prompt and the model's raw reply. If GITHUB_STEP_SUMMARY is set, the run's
 figures and the posted review go to the job summary.
@@ -206,6 +207,22 @@ def indent(text, by="    "):
 def approx_tokens(chars):
     """A rough token count for the log: about 3.5 characters a token."""
     return round(chars / 3.5)
+
+
+def annotate(level, title, message):
+    """An annotation card on the Actions run page (notice, warning or error).
+
+    Outside Actions it is an ordinary log line.
+    """
+    if not IN_ACTIONS:
+        log(f"{level}: {title}: {message}")
+        return
+    def esc(v, prop=False):
+        v = str(v).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        return v.replace(":", "%3A").replace(",", "%2C") if prop else v
+    # stderr, like the rest of the log, so it lands in order; the runner reads
+    # workflow commands from both streams.
+    log(f"::{level} title={esc(title, True)}::{esc(message)}")
 
 
 def step_summary(lines):
@@ -461,8 +478,11 @@ def ask_model(cfg, user, index, total):
         try:
             resp = http_json("POST", url, headers, body, timeout=cfg["timeout"])
             log(f"model answered part {index}/{total} in {time.monotonic() - started:.0f}s")
-            log_response(resp)
-            return parse_review(resp)
+            usage = log_response(resp)
+            review = parse_review(resp)
+            review["usage"] = usage
+            review["attempts"] = attempt
+            return review
         except HTTPFailure as e:
             elapsed = time.monotonic() - started
             if e.status not in RETRY_STATUSES or attempt == RETRY_ATTEMPTS:
@@ -490,7 +510,7 @@ def log_response(resp):
              f"tool calls: {', '.join(calls) or 'none'}"]
     if resp.get("model"):
         parts.insert(0, f"served by {resp['model']}")
-    usage = resp.get("usage") or {}
+    usage = dict(resp.get("usage") or {})
     if usage:
         parts.append(f"tokens: {usage.get('prompt_tokens', '?')} in, {usage.get('completion_tokens', '?')} out")
     timings = resp.get("timings") or {}  # llama-server's own figures
@@ -500,13 +520,14 @@ def log_response(resp):
         parts.append(f"{timings['prompt_per_second']:.0f} tok/s reading")
     log("model: " + "; ".join(parts))
     if choice.get("finish_reason") == "length":
-        log("::warning::the model hit max_tokens; its review may be cut short" if IN_ACTIONS
-            else "warning: the model hit max_tokens; its review may be cut short")
+        annotate("warning", "LLM review cut short", "The model hit max_tokens, so its review may be incomplete.")
     if not calls:
-        log("the model didn't call submit_review; reading its reply as text")
+        annotate("warning", "LLM review not structured",
+                 "The model didn't call submit_review; its reply was read as text.")
     if debug_on():
         with group("Raw model reply (debug)"):
             log(json.dumps(msg, indent=2)[:200000])
+    return usage
 
 
 def log_part_review(r):
@@ -724,10 +745,15 @@ def post_review(cfg, head_sha, body, comments, event="COMMENT"):
                 raise
             if payload["event"] != "COMMENT":
                 log(f"{payload['event']} refused ({e}); posting as COMMENT")
+                annotate("warning", "LLM review verdict refused",
+                         f"GitHub refused {payload['event']}, so the review was posted as a comment.")
                 payload["body"] += f"\n\n_GitHub refused this review's verdict ({payload['event']}), so it was posted as a comment._"
                 payload["event"] = "COMMENT"
             elif payload["comments"]:
                 log(f"inline comments refused ({e}); posting them in the review body")
+                annotate("warning", "LLM review comments moved",
+                         f"GitHub wouldn't place {len(payload['comments'])} inline comment(s), "
+                         "so they're in the review body.")
                 # The bodies already carry their titles, and are defanged.
                 extra = ["", "### Inline comments", "", "GitHub wouldn't place these on the diff.", ""]
                 extra += [bullet(f"`{c['path']}:{c['line']}`: {c['body']}") for c in payload["comments"]]
@@ -809,6 +835,27 @@ def finish_check(cfg, check_id, conclusion, title, summary):
         log(f"couldn't finish the {CHECK_NAME} check: {e}")
 
 
+def review_stats(n_total, n_inline, n_unverified, reviewed, skipped, in_full, requests, seconds,
+                 tokens_in, tokens_out, retries, posted):
+    """The run at a glance, a few short lines, for the annotation card."""
+    def n(k, word):
+        return f"{k} {word}{'s' if k != 1 else ''}"
+    lines = [
+        f"{n(n_total, 'comment')} ({n_inline} inline, {n_total - n_inline} in the body), "
+        f"{n_unverified} couldn't verify",
+        f"{n(reviewed, 'file')} reviewed, {skipped} skipped, {in_full} read in full",
+    ]
+    model = f"{n(requests, 'request')} in {seconds:.0f}s"
+    if tokens_in or tokens_out:
+        model += f", {tokens_in:,} tokens in, {tokens_out:,} out"
+    if retries:
+        model += f", {n(retries, 'retry').replace('retrys', 'retries')}"
+    lines.append(model)
+    if posted and posted.get("html_url"):
+        lines.append(posted["html_url"])
+    return lines
+
+
 def check_result(event, posted):
     """The check's conclusion and title for a review that was posted.
 
@@ -876,6 +923,8 @@ def main():
         # (or an admin overrides) rather than merging unreviewed.
         finish_check(cfg, check_id, "failure", "Not reviewed",
                      f"The review couldn't be done: {type(e).__name__}: {str(e)[:2000]}")
+        if not isinstance(e, KeyboardInterrupt):
+            annotate("error", "LLM review failed", f"{type(e).__name__}: {str(e)[:500]}")
         raise
     finish_check(cfg, check_id, conclusion, title, summary)
     log(f"check: {conclusion} ({title}); done in {time.monotonic() - started:.0f}s")
@@ -955,6 +1004,16 @@ def review_pr(cfg, pr):
     if posted and posted.get("state") != "CHANGES_REQUESTED":
         dismiss_stale_change_requests(cfg, posted)
     n_unverified = len({u for r in reviews for u in r.get("unverified") or []})
+    n_total = sum(1 for r in reviews for c in r["comments"] if c["body"])
+    tokens_in = sum(int((r.get("usage") or {}).get("prompt_tokens") or 0) for r in reviews)
+    tokens_out = sum(int((r.get("usage") or {}).get("completion_tokens") or 0) for r in reviews)
+    retries = sum(r.get("attempts", 1) - 1 for r in reviews)
+    annotate("notice", f"LLM review: {HEADLINES.get(event, 'Reviewed')}", "\n".join(review_stats(
+        n_total, len(comments), n_unverified, len(blocks), len(skipped), len(context_files),
+        len(chunks), sum(timings), tokens_in, tokens_out, retries, posted)))
+    if not complete:
+        annotate("warning", "LLM review incomplete",
+                 "Part of the diff wasn't reviewed (truncated, too large to diff, or over 3000 files).")
     step_summary([
         f"## LLM review of #{cfg['pr']}", "",
         "| | |", "|---|---|",

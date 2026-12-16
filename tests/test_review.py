@@ -468,6 +468,29 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn("<diff>", out)  # the prompt only with debug on
         self.assertNotIn("Bearer", out)
 
+    def test_stats_annotation(self):
+        reply = tool_response("s", [
+            {"path": "a.py", "line": 3, "title": "t", "body": "x"},
+            {"path": "a.py", "line": 99, "title": "t", "body": "y"},
+        ], unverified=["u"])
+        reply["usage"] = {"prompt_tokens": 1200, "completion_tokens": 80}
+        self.model_replies = [review.HTTPFailure(504, "gateway"), reply]
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
+        line = next(l for l in out.splitlines() if l.startswith("::notice "))
+        self.assertTrue(line.startswith("::notice title=LLM review%3A Reviewed::"), line)
+        self.assertIn("2 comments (1 inline, 1 in the body), 1 couldn't verify%0A", line)
+        self.assertIn("2 files reviewed, 2 skipped, 1 read in full%0A", line)
+        self.assertIn("1,200 tokens in, 80 out, 1 retry", line)
+
+    def test_failure_annotation(self):
+        self.model_replies = [review.HTTPFailure(401, "bad key")]
+        err = io.StringIO()
+        with mock.patch.object(review, "IN_ACTIONS", True), contextlib.redirect_stderr(err):
+            with self.assertRaises(review.HTTPFailure):
+                self.run_main()
+        self.assertIn("::error title=LLM review failed::HTTPFailure%3A HTTP 401", err.getvalue().replace(": HTTP", "%3A HTTP"))
+
     def test_debug_logs_the_prompt(self):
         self.model_replies = [tool_response("fine", [])]
         out = self.run_logged(RUNNER_DEBUG="1")
