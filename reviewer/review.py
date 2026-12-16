@@ -576,7 +576,7 @@ def normalise(review):
             comments.append({
                 "path": str(c["path"]).strip(),
                 "line": int(c["line"]),
-                "title": str(c.get("title") or "").strip().rstrip("."),
+                "title": re.sub(r"\s+", " ", str(c.get("title") or "")).strip().rstrip("."),
                 "body": str(c["body"]).strip(),
             })
         except (KeyError, TypeError, ValueError, AttributeError):
@@ -640,11 +640,11 @@ def bullet(text):
     return "- " + "\n".join([lines[0]] + [("  " + l) if l.strip() else "" for l in lines[1:]])
 
 
-def off_diff_section(comments, heading="Not on the diff"):
-    """Comments that couldn't be placed on a line, in full, for the body."""
-    out = ["", f"### {heading}", ""]
-    for c in comments:
-        out.append(bullet(f"`{c['path']}:{c['line']}`: {inline_body(c)}"))
+def not_inline_section(comments):
+    """Comments that weren't placed inline, in full, each with the reason."""
+    out = ["", "### Not placed inline", ""]
+    for c, why in comments:
+        out.append(bullet(f"`{c['path']}:{c['line']}` _({why})_: {inline_body(c)}"))
     return out
 
 
@@ -676,17 +676,17 @@ def build_review(cfg, reviews, commentable, reviewed, skipped, parts, guidance_f
                 log(f"dropped {where}: empty body")
                 continue
             if c["path"] not in commentable:
-                why = "the file isn't in the reviewed diff"
+                why = "file not in the reviewed diff"
             elif c["line"] not in commentable[c["path"]]:
-                why = "the line isn't part of the diff"
+                why = "line not in the diff"
             elif len(placed) >= cfg["max_comments"]:
-                why = f"over MAX_COMMENTS ({cfg['max_comments']})"
+                why = f"over the limit of {cfg['max_comments']} inline comments"
             else:
                 placed.append({"path": c["path"], "line": c["line"], "side": "RIGHT", "body": defang(inline_body(c))})
                 kept.append(c)
                 log(f"inline: {where}")
                 continue
-            unplaced.append(c)
+            unplaced.append((c, why))
             log(f"in the body: {where} ({why})")
     unverified = []
     for r in reviews:
@@ -702,7 +702,7 @@ def build_review(cfg, reviews, commentable, reviewed, skipped, parts, guidance_f
         body += ["", "### Comments", ""]
         body += [f"- `{c['path']}:{c['line']}`: {title_of(c)}" for c in kept]
     if unplaced:
-        body += off_diff_section(unplaced)
+        body += not_inline_section(unplaced)
     if unverified:
         body += ["", "### Couldn't verify", ""]
         body += [bullet(u) for u in unverified]
@@ -730,16 +730,17 @@ def post_review(cfg, head_sha, body, comments, event="COMMENT"):
     GitHub refuses an APPROVE or REQUEST_CHANGES it doesn't allow (the
     token's identity wrote the PR, or Actions may not approve), and inline
     comments on lines that moved. First the verdict becomes a COMMENT, then
-    the inline comments move into the body. Returns the posted review.
+    the inline comments move into the body. Returns the posted review and
+    how many comments it carries inline.
     """
     path = f"/repos/{cfg['repo']}/pulls/{cfg['pr']}/reviews"
     payload = {"commit_id": head_sha, "event": event, "body": body, "comments": comments}
     if cfg["dry_run"]:
         print(json.dumps(payload, indent=2))
-        return None
+        return None, len(comments)
     while True:
         try:
-            return github("POST", path, cfg["token"], payload)
+            return github("POST", path, cfg["token"], payload), len(payload["comments"])
         except HTTPFailure as e:
             if e.status != 422:
                 raise
@@ -755,7 +756,7 @@ def post_review(cfg, head_sha, body, comments, event="COMMENT"):
                          f"GitHub wouldn't place {len(payload['comments'])} inline comment(s), "
                          "so they're in the review body.")
                 # The bodies already carry their titles, and are defanged.
-                extra = ["", "### Inline comments", "", "GitHub wouldn't place these on the diff.", ""]
+                extra = ["", "### Inline comments", "", "GitHub wouldn't accept these as inline comments.", ""]
                 extra += [bullet(f"`{c['path']}:{c['line']}`: {c['body']}") for c in payload["comments"]]
                 payload.update(body=insert_before_about(payload["body"], extra), comments=[])
             else:
@@ -998,8 +999,8 @@ def review_pr(cfg, pr):
         log(f"event: {event}; {len(comments)} inline comment(s)")
     with group("Review body"):
         log(body)
-    posted = post_review(cfg, head_sha, body, comments, event)
-    log(f"posted a {posted['state'] if posted else event} review with {len(comments)} inline comment(s)"
+    posted, n_inline = post_review(cfg, head_sha, body, comments, event)
+    log(f"posted a {posted['state'] if posted else event} review with {n_inline} inline comment(s)"
         + (f": {posted['html_url']}" if posted and posted.get("html_url") else ""))
     if posted and posted.get("state") != "CHANGES_REQUESTED":
         dismiss_stale_change_requests(cfg, posted)
@@ -1009,7 +1010,7 @@ def review_pr(cfg, pr):
     tokens_out = sum(int((r.get("usage") or {}).get("completion_tokens") or 0) for r in reviews)
     retries = sum(r.get("attempts", 1) - 1 for r in reviews)
     annotate("notice", f"LLM review: {HEADLINES.get(event, 'Reviewed')}", "\n".join(review_stats(
-        n_total, len(comments), n_unverified, len(blocks), len(skipped), len(context_files),
+        n_total, n_inline, n_unverified, len(blocks), len(skipped), len(context_files),
         len(chunks), sum(timings), tokens_in, tokens_out, retries, posted)))
     if not complete:
         annotate("warning", "LLM review incomplete",
@@ -1021,7 +1022,7 @@ def review_pr(cfg, pr):
         + (f" ([link]({posted['html_url']}))" if posted and posted.get("html_url") else "") + " |",
         f"| Model | `{cfg['model']}`, {len(chunks)} request(s), {sum(timings):.0f}s |",
         f"| Files | {len(blocks)} reviewed, {len(skipped)} skipped, {len(context_files)} read in full |",
-        f"| Comments | {len(comments)} inline, {n_unverified} couldn't verify |",
+        f"| Comments | {n_total} ({n_inline} inline), {n_unverified} couldn't verify |",
         f"| Guidance | {', '.join(f'`{p}`' for p in guidance_files) or 'none'} |",
         "", "<details><summary>The review</summary>", "", body, "", "</details>", "",
     ])

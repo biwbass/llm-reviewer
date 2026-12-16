@@ -74,7 +74,7 @@ class ParseReview(unittest.TestCase):
 
     def test_titles_and_unverified(self):
         r = review.parse_review(tool_response(
-            "ok", [{"path": "a.py", "line": 3, "title": " Unused import. ", "body": "bug"}],
+            "ok", [{"path": "a.py", "line": 3, "title": " Unused\n  import. ", "body": "bug"}],
             unverified=["the chart default", " ", "the node label"]))
         self.assertEqual(r["comments"][0]["title"], "Unused import")
         self.assertEqual(r["unverified"], ["the chart default", "the node label"])
@@ -133,7 +133,8 @@ class BuildReview(unittest.TestCase):
         self.assertIn("**Changes requested** · 3 comments · 2 things it couldn't verify", body)
         self.assertIn("Bumps the image.\n\nSecond part.", body)
         self.assertIn("### Comments\n\n- `a.py:2`: Wrong tag\n- `b.py:1`: No title here.", body)
-        self.assertIn("### Not on the diff\n\n- `a.py:9`: **Stale README**\n\n  Says v1.", body)
+        self.assertIn("### Not placed inline\n\n- `a.py:9` _(line not in the diff)_: **Stale README**\n\n  Says v1.",
+                      body)
         self.assertIn("### Couldn't verify\n\n- the digest\n- the node label\n", body)
 
     def test_headline_without_verdicts(self):
@@ -145,6 +146,8 @@ class BuildReview(unittest.TestCase):
         reviews = [{"summary": "s", "comments": [{"path": "a", "line": 1, "body": str(i)} for i in range(5)]}]
         _, placed, _ = review.build_review(dict(CFG, max_comments=2), reviews, {"a": {1}}, 1, [], 1)
         self.assertEqual(len(placed), 2)
+        body, _, _ = review.build_review(dict(CFG, max_comments=2), reviews, {"a": {1}}, 1, [], 1)
+        self.assertIn("`a:1` _(over the limit of 2 inline comments)_: 2", body)
 
 
 class Verdict(unittest.TestCase):
@@ -463,7 +466,7 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("  - a.py:3: Unused import", out)
         self.assertIn("  - the caller", out)
         self.assertIn("inline: a.py:3", out)
-        self.assertIn("in the body: a.py:99 (the line isn't part of the diff)", out)
+        self.assertIn("in the body: a.py:99 (line not in the diff)", out)
         self.assertIn("finish_reason=None", out)
         self.assertNotIn("<diff>", out)  # the prompt only with debug on
         self.assertNotIn("Bearer", out)
@@ -509,9 +512,11 @@ class EndToEnd(unittest.TestCase):
     def test_422_falls_back_to_body(self):
         self.reject_inline = True
         self.model_replies = [tool_response("s", [{"path": "a.py", "line": 2, "body": "x"}])]
-        self.run_main()
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
         self.assertEqual(self.posts[0]["comments"], [])
         self.assertIn("### Inline comments", self.posts[0]["body"])
+        self.assertIn("1 comment (0 inline, 1 in the body)", out.replace("%0A", "\n"))
         self.assertIn("`a.py:2`: x", self.posts[0]["body"])
         self.assertLess(self.posts[0]["body"].index("`a.py:2`: x"),
                         self.posts[0]["body"].index("About this review"))
