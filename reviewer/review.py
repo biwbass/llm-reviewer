@@ -37,6 +37,7 @@ import fnmatch
 import json
 import os
 import re
+import secrets
 import sys
 import time
 import urllib.error
@@ -198,6 +199,22 @@ class group:
         if IN_ACTIONS:
             log("::endgroup::")
         return False
+
+
+def log_untrusted(text):
+    """Log text from the PR or the model as-is, but inert.
+
+    Actions reads any log line starting with "::" as a workflow command, so
+    a PR could otherwise forge annotations or switch off the rest of the
+    log. Commands are paused around the text with a token it can't guess.
+    """
+    if not IN_ACTIONS:
+        log(text)
+        return
+    token = secrets.token_hex(16)
+    log(f"::stop-commands::{token}")
+    log(text)
+    log(f"::{token}::")
 
 
 def indent(text, by="    "):
@@ -470,7 +487,7 @@ def ask_model(cfg, user, index, total):
     log(f"prompt: {size:,} chars (~{approx_tokens(size):,} tokens), system prompt included")
     if debug_on():
         with group(f"Prompt, part {index}/{total} (debug)"):
-            log(user)
+            log_untrusted(user)
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         started = time.monotonic()
         log(f"asking {cfg['model']} (attempt {attempt}/{RETRY_ATTEMPTS}, timeout {cfg['timeout']:.0f}s); "
@@ -526,7 +543,7 @@ def log_response(resp):
                  "The model didn't call submit_review; its reply was read as text.")
     if debug_on():
         with group("Raw model reply (debug)"):
-            log(json.dumps(msg, indent=2)[:200000])
+            log_untrusted(json.dumps(msg, indent=2)[:200000])
     return usage
 
 
@@ -998,7 +1015,7 @@ def review_pr(cfg, pr):
                                              guidance_files, context_files, complete)
         log(f"event: {event}; {len(comments)} inline comment(s)")
     with group("Review body"):
-        log(body)
+        log_untrusted(body)
     posted, n_inline = post_review(cfg, head_sha, body, comments, event)
     log(f"posted a {posted['state'] if posted else event} review with {n_inline} inline comment(s)"
         + (f": {posted['html_url']}" if posted and posted.get("html_url") else ""))

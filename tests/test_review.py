@@ -494,6 +494,17 @@ class EndToEnd(unittest.TestCase):
                 self.run_main()
         self.assertIn("::error title=LLM review failed::HTTPFailure%3A HTTP 401", err.getvalue().replace(": HTTP", "%3A HTTP"))
 
+    def test_untrusted_text_cannot_issue_commands(self):
+        self.model_replies = [tool_response("fine\n::error::forged", [])]
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
+        lines = out.splitlines()
+        forged = lines.index("::error::forged")
+        stop = max(i for i, l in enumerate(lines[:forged]) if l.startswith("::stop-commands::"))
+        token = lines[stop].split("::")[2]
+        self.assertEqual(len(token), 32)
+        self.assertIn(f"::{token}::", lines[forged:])
+
     def test_debug_logs_the_prompt(self):
         self.model_replies = [tool_response("fine", [])]
         out = self.run_logged(RUNNER_DEBUG="1")
