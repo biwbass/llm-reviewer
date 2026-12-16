@@ -505,6 +505,18 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(len(token), 32)
         self.assertIn(f"::{token}::", lines[forged:])
 
+    def test_model_fields_cannot_issue_commands(self):
+        self.model_replies = [tool_response("s", [
+            {"path": "a.py\n::error::path", "line": 3, "title": "t", "body": "x"},
+        ], unverified=["u\n  ::stop-commands::abc"])]
+        with mock.patch.object(review, "IN_ACTIONS", True):
+            out = self.run_logged()
+        body_start = out.index("::group::Review body")
+        outside = out[:body_start].splitlines()
+        self.assertFalse([l for l in outside if l.lstrip().startswith(("::error::path", "::stop-commands::abc"))])
+        self.assertIn(">   ::stop-commands::abc", outside)
+        self.assertIn("> ::error::path:3: t", outside)
+
     def test_debug_logs_the_prompt(self):
         self.model_replies = [tool_response("fine", [])]
         out = self.run_logged(RUNNER_DEBUG="1")

@@ -174,8 +174,20 @@ REVIEW_TOOL = {
 }
 
 
-def log(msg):
+def raw(msg):
+    """Write to the log as-is. Only for the script's own workflow commands."""
     print(msg, file=sys.stderr, flush=True)
+
+
+def log(msg):
+    """Write to the log, with any line that would read as a workflow command
+    ("::" at its start, leading whitespace aside) prefixed so it doesn't.
+
+    Paths, PR text and model output all pass through here, and any of them
+    could hold a line like "::error::..." or "::stop-commands::...".
+    """
+    lines = str(msg).split("\n")
+    raw("\n".join(("> " + l) if l.lstrip().startswith("::") else l for l in lines))
 
 
 IN_ACTIONS = os.environ.get("GITHUB_ACTIONS") == "true"
@@ -192,12 +204,15 @@ class group:
         self.title = title
 
     def __enter__(self):
-        log(f"::group::{self.title}" if IN_ACTIONS else f"== {self.title}")
+        if IN_ACTIONS:
+            raw(f"::group::{one_line(self.title)}")
+        else:
+            log(f"== {self.title}")
         return self
 
     def __exit__(self, *exc):
         if IN_ACTIONS:
-            log("::endgroup::")
+            raw("::endgroup::")
         return False
 
 
@@ -212,9 +227,13 @@ def log_untrusted(text):
         log(text)
         return
     token = secrets.token_hex(16)
-    log(f"::stop-commands::{token}")
-    log(text)
-    log(f"::{token}::")
+    raw(f"::stop-commands::{token}")
+    raw(text)
+    raw(f"::{token}::")
+
+
+def one_line(text):
+    return re.sub(r"\s+", " ", str(text)).strip()
 
 
 def indent(text, by="    "):
@@ -239,7 +258,7 @@ def annotate(level, title, message):
         return v.replace(":", "%3A").replace(",", "%2C") if prop else v
     # stderr, like the rest of the log, so it lands in order; the runner reads
     # workflow commands from both streams.
-    log(f"::{level} title={esc(title, True)}::{esc(message)}")
+    raw(f"::{level} title={esc(title, True)}::{esc(message)}")
 
 
 def step_summary(lines):
