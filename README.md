@@ -221,7 +221,10 @@ tried up to 3 times (2 retries, 5 and 10 seconds apart), so a blip doesn't throw
 the model's work. Reads and updates are simply sent again. Posting the
 review and opening the check first look for what the failed request may
 have created: each review carries a hidden `<!-- llm-review-post ... -->`
-marker and each check run an `external_id`, so a retry never posts twice.
+marker and each check run an `external_id`, so a retry doesn't post twice.
+If that lookup fails too, the request is sent again anyway: losing the review
+is worse than a rare duplicate. A duplicate check run is closed with the
+same conclusion when the run finishes, so it can't stay pending.
 A 4xx isn't retried. If GitHub is still failing after 3 tries, the check
 fails as "Not reviewed"; re-run the job.
 

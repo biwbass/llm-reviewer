@@ -241,6 +241,7 @@ class FakeGitHub(unittest.TestCase):
         self.files_failures = []
         self.stored_reviews = []  # what POST /reviews kept, as GET /reviews lists it
         self.fail_review_gets = False
+        self.fail_check_gets = 0      # how many check-run lookups fail
         self.http_calls = []
 
     def fake_raw(self, path, token):
@@ -321,6 +322,9 @@ class FakeGitHub(unittest.TestCase):
             return {"id": cid}
         if method == "GET" and path.startswith("/repos/o/r/commits/abc/check-runs?"):
             self.assertIn("check_name=LLM%20review", path)
+            if self.fail_check_gets:
+                self.fail_check_gets -= 1
+                raise review.HTTPFailure(404, "")  # not transient: the lookup fails at once
             return {"check_runs": [dict(c, id=i) for i, c in self.checks.items()]}
         m = re.match(r"^/repos/o/r/check-runs/(\d+)$", path)
         if method == "PATCH" and m:
@@ -827,6 +831,17 @@ class GitHubBlips(FakeGitHub):
         self.run_main()
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.check()["conclusion"], "success")
+
+    def test_a_duplicate_check_is_closed_too(self):
+        # Stored despite a 500, and the lookup that would have found it fails:
+        # a second check opens, and both end with the same conclusion.
+        self.check_post_failures = ["stored-then-500"]
+        self.fail_check_gets = 1
+        self.model_replies = [tool_response("fine", [])]
+        self.run_main()
+        self.assertEqual(list(self.checks), [500, 501])
+        self.assertEqual(self.checks[500]["external_id"], self.checks[501]["external_id"])
+        self.assertEqual([c.get("conclusion") for c in self.checks.values()], ["success", "success"])
 
     def test_a_check_stored_despite_a_500_isnt_opened_twice(self):
         self.check_post_failures = ["stored-then-500"]

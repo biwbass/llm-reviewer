@@ -1227,13 +1227,14 @@ def start_check(cfg, head_sha):
     if cfg["dry_run"]:
         return None
     # Tags this run's check, so a retry after a 5xx can find one that was
-    # created anyway instead of opening a second.
+    # created anyway instead of opening a second, and finish_check can close
+    # any second one a missed lookup let through.
     external_id = uuid.uuid4().hex
+    cfg["check_tag"] = (head_sha, external_id)
 
     def find():
-        runs = github("GET", f"/repos/{cfg['repo']}/commits/{head_sha}/check-runs"
-                             f"?check_name={urllib.parse.quote(CHECK_NAME)}&per_page=100", cfg["token"])
-        return next((r for r in (runs or {}).get("check_runs") or [] if r.get("external_id") == external_id), None)
+        cfg["check_retried"] = True  # a duplicate is possible from here on
+        return next((r for r in check_runs(cfg, head_sha) if r.get("external_id") == external_id), None)
 
     try:
         run = github("POST", f"/repos/{cfg['repo']}/check-runs", cfg["token"], {
@@ -1249,17 +1250,37 @@ def start_check(cfg, head_sha):
         return None
 
 
+def check_runs(cfg, head_sha):
+    runs = github("GET", f"/repos/{cfg['repo']}/commits/{head_sha}/check-runs"
+                         f"?check_name={urllib.parse.quote(CHECK_NAME)}&per_page=100", cfg["token"])
+    return (runs or {}).get("check_runs") or []
+
+
 def finish_check(cfg, check_id, conclusion, title, summary):
+    """Complete this run's check, and any duplicate of it.
+
+    A duplicate happens when GitHub stored the opening POST despite a 5xx and
+    the lookup missed it; it carries the same external_id. Left alone it
+    would stay in progress forever and hold up a repo that requires the
+    check, so it gets the same conclusion.
+    """
     if check_id is None:
         return
+    done = {"status": "completed", "conclusion": conclusion, "output": {"title": title, "summary": summary[:60000]}}
     try:
-        github("PATCH", f"/repos/{cfg['repo']}/check-runs/{check_id}", cfg["token"], {
-            "status": "completed",
-            "conclusion": conclusion,
-            "output": {"title": title, "summary": summary[:60000]},
-        })
+        github("PATCH", f"/repos/{cfg['repo']}/check-runs/{check_id}", cfg["token"], done)
     except HTTPFailure as e:
         log(f"couldn't finish the {CHECK_NAME} check: {e}")
+    if not cfg.get("check_retried"):
+        return
+    head_sha, external_id = cfg["check_tag"]
+    try:
+        for r in check_runs(cfg, head_sha):
+            if r.get("external_id") == external_id and r.get("id") != check_id and r.get("status") != "completed":
+                github("PATCH", f"/repos/{cfg['repo']}/check-runs/{r['id']}", cfg["token"], done)
+                log(f"closed a duplicate {CHECK_NAME} check ({r['id']})")
+    except (HTTPFailure, urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        log(f"couldn't look for a duplicate {CHECK_NAME} check: {e}")
 
 
 def review_stats(n_total, n_inline, n_unverified, reviewed, skipped, in_full, requests, seconds,
