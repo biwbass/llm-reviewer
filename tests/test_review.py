@@ -59,6 +59,18 @@ class Chunking(unittest.TestCase):
     def test_fits_in_one(self):
         self.assertEqual(len(review.chunk_files([("a", "x" * 10), ("b", "y" * 10)], 100)), 1)
 
+    def test_chunks_reserve_each_files_extra_only_where_it_goes(self):
+        blocks = [("a", "x" * 100), ("b", "y" * 100), ("c", "z" * 100)]
+        # a's 150 chars of threads fit beside a alone, not beside a and b.
+        chunks = review.chunk_files(blocks, 300, {"a": 150})
+        self.assertEqual([[p for p, _ in c] for c in chunks], [["a"], ["b", "c"]])
+        # Before, every request reserved all of it: 150 off each, so one file per request.
+        self.assertEqual(len(review.chunk_files(blocks, 150)), 3)
+        # The reservation is capped, and the diff keeps its floor.
+        self.assertEqual(len(review.chunk_files(blocks, 400, {"a": 90, "b": 90, "c": 90}, extra_cap=100)), 1)
+        one = review.chunk_files([("a", "x" * 500)], 300, {"a": 280}, floor=200)
+        self.assertTrue(one[0][0][1].startswith("x" * 200 + review.TRUNCATED_NOTE))
+
     def test_splits_by_file_and_truncates_oversized(self):
         chunks = review.chunk_files([("a", "x" * 60), ("b", "y" * 60), ("c", "z" * 500)], 100)
         self.assertEqual([[p for p, _ in c] for c in chunks], [["a"], ["b"], ["c"]])
@@ -203,6 +215,8 @@ class FakeGitHub(unittest.TestCase):
         self.checks = {}          # id -> the check run's latest state
         self.refuse_checks = False
         self.threads = []         # GraphQL reviewThreads nodes
+        self.viewer = "llm-review-biwbass[bot]"
+        self.poster = "llm-review-biwbass[bot]"   # who POST /reviews says posted
         self.graphql_calls = []
         self.graphql_error = None
 
@@ -229,7 +243,7 @@ class FakeGitHub(unittest.TestCase):
                 raise self.graphql_error
             self.assertEqual(body["variables"]["pr"], 7)
             self.assertEqual((body["variables"]["owner"], body["variables"]["name"]), ("o", "r"))
-            return {"data": {"repository": {"pullRequest": {"reviewThreads": {
+            return {"data": {"viewer": {"login": self.viewer}, "repository": {"pullRequest": {"reviewThreads": {
                 "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.threads}}}}}
         path = url[len(review.GITHUB_API):]
         if method == "GET" and path == "/repos/o/r/pulls/7":
@@ -250,7 +264,7 @@ class FakeGitHub(unittest.TestCase):
             self.posts.append(body)
             state = {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}.get(body["event"], "COMMENTED")
             return {"id": 99, "state": state, "commit_id": body["commit_id"],
-                    "user": {"login": "llm-review-biwbass[bot]"}}
+                    "user": {"login": self.poster}}
         if method == "GET" and path.startswith("/repos/o/r/pulls/7/reviews?"):
             return self.existing_reviews
         m = re.match(r"^/repos/o/r/pulls/7/reviews/(\d+)/dismissals$", path)
@@ -415,6 +429,15 @@ class EndToEnd(FakeGitHub):
         self.assertEqual(self.posts[0]["event"], "COMMENT")
         self.assertEqual(self.dismissed, [1])
 
+    def test_the_shared_actions_token_dismisses_nothing(self):
+        # Another workflow's change request, posted as the same github-actions[bot].
+        self.poster = "github-actions[bot]"
+        self.existing_reviews = [{"id": 1, "state": "CHANGES_REQUESTED", "user": {"login": "github-actions[bot]"}}]
+        self.model_replies = [tool_response("better now", [])]
+        self.run_main(ALLOW_VERDICTS="true")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.dismissed, [])
+
     def check(self):
         self.assertEqual(list(self.checks), [500])
         return self.checks[500]
@@ -561,13 +584,17 @@ class EndToEnd(FakeGitHub):
 
 
 
-def thread(path, line, comments, resolved=False, outdated=False, total=None):
+def thread(path, line, comments, resolved=False, outdated=False, total=None, mine=("llm-review-biwbass", "me")):
+    """A reviewThreads node as the query returns it: the opening comment and
+    the newest 29, which overlap on a short thread."""
+    nodes = [{"id": f"c{i}", "author": {"__typename": "Bot" if who.startswith(("llm-review", "github-actions"))
+                                        else "User", "login": who},
+              "viewerDidAuthor": who in mine, "body": body}
+             for i, (who, body) in enumerate(comments)]
     return {"path": path, "line": None if outdated else line, "originalLine": line,
             "isResolved": resolved, "isOutdated": outdated,
-            "comments": {"totalCount": total or len(comments), "nodes": [
-                {"author": {"__typename": "Bot" if who.startswith("llm-review") else "User", "login": who},
-                 "viewerDidAuthor": who in ("llm-review-biwbass", "me"), "body": body}
-                for who, body in comments]}}
+            "opening": {"totalCount": total or len(comments), "nodes": nodes[:1]},
+            "latest": {"nodes": nodes[-29:]}}
 
 
 class EarlierThreads(FakeGitHub):
@@ -609,7 +636,7 @@ class EarlierThreads(FakeGitHub):
         self.assertIn("### a.py:4 (open, outdated: the code it was on has changed since)", section)
         self.assertIn("x" * 2000 + " [... cut]", section)
         self.assertNotIn("x" * 2001, section)
-        self.assertIn("[4 more replies not shown]", section)
+        self.assertIn("[4 earlier replies not shown]", section)
 
     def test_budget_drops_resolved_threads_first(self):
         self.threads = [thread("a.py", n, [("p", f"point {n} " + "y" * 300)], resolved=n != 5)
@@ -631,6 +658,29 @@ class EarlierThreads(FakeGitHub):
         self.assertNotIn("z" * 100, section)
         self.assertIn("[... 1 more thread(s) not shown]", section)
         self.assertIn("Read 1 earlier review thread on this PR.", self.posts[0]["body"])
+
+    def test_a_long_thread_keeps_its_opening_and_newest_replies(self):
+        comments = [("llm-review-biwbass", "the point")] + [("jordan", f"reply {n}") for n in range(1, 40)]
+        self.threads = [thread("a.py", 3, comments)]
+        self.model_replies = [tool_response("ok", [])]
+        self.run_main()
+        section = self.prompt().split("<earlier_review>")[1].split("</earlier_review>")[0]
+        self.assertIn("the point", section)
+        self.assertIn("reply 39", section)        # the newest
+        self.assertIn("reply 11", section)        # the oldest of the newest 29
+        self.assertNotIn("reply 10\n", section)
+        self.assertLess(section.index("the point"), section.index("[10 earlier replies not shown]"))
+        self.assertLess(section.index("[10 earlier replies not shown]"), section.index("reply 11"))
+
+    def test_the_shared_actions_token_marks_nothing_as_yours(self):
+        # Without the App, the reviewer posts as github-actions[bot], like every other workflow.
+        self.viewer = "github-actions[bot]"
+        self.threads = [thread("a.py", 3, [("github-actions", "another workflow's comment")],
+                               mine=("github-actions",))]
+        self.model_replies = [tool_response("ok", [])]
+        self.run_main()
+        self.assertIn("- github-actions: another workflow's comment", self.prompt())
+        self.assertNotIn("(you, in an earlier review)", self.prompt())
 
     def test_no_threads_no_section(self):
         self.model_replies = [tool_response("ok", [])]

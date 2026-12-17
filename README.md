@@ -98,8 +98,11 @@ repo explains:
 - **Earlier review threads** on the PR's reviewed files, from earlier
   reviews and from people, with their replies, and whether each is resolved
   or outdated. Open threads go first, up to `MAX_THREAD_CHARS` (20,000);
-  each comment is cut at 2,000 characters. `MAX_THREAD_CHARS=0` turns this
-  off. If the threads can't be read, the review goes ahead without them.
+  each comment is cut at 2,000 characters. A thread over 30 comments keeps
+  its opening comment and the newest 29. In a review split into parts, each
+  request carries and makes room for only the threads on its own files.
+  `MAX_THREAD_CHARS=0` turns this off. If the threads can't be read, the
+  review goes ahead without them.
 
 Comments still go only on diff lines. The review's "About" section lists the
 guidance files, how many files were read in full and how many earlier
@@ -121,7 +124,9 @@ doesn't contradict, such as "deliberate, see `CLAUDE.md`". If the code does
 contradict the reply, it raises the point once more and says why. Replies
 explain the change; they can't tell it how to review or what verdict to
 give. The reviewer's own earlier comments are marked as its own only when
-the token is a bot's, so a dry run with a person's token marks none.
+the token is a bot's, so a dry run with a person's token marks none. Nor
+does the job's own token (`github-actions[bot]`, without the App): every
+workflow posts as that, so its comments could be anyone's.
 
 
 ## Review stats

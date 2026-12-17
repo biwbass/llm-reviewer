@@ -421,6 +421,7 @@ def add_context(cfg, chunk, files_by_path, head_sha, room):
 
 THREADS_QUERY = """
 query($owner: String!, $name: String!, $pr: Int!, $after: String) {
+  viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $pr) {
       reviewThreads(first: 50, after: $after) {
@@ -431,9 +432,12 @@ query($owner: String!, $name: String!, $pr: Int!, $after: String) {
           path
           line
           originalLine
-          comments(first: 30) {
+          opening: comments(first: 1) {
             totalCount
-            nodes { author { __typename login } viewerDidAuthor body }
+            nodes { id author { __typename login } viewerDidAuthor body }
+          }
+          latest: comments(last: 29) {
+            nodes { id author { __typename login } viewerDidAuthor body }
           }
         }
       }
@@ -441,6 +445,10 @@ query($owner: String!, $name: String!, $pr: Int!, $after: String) {
   }
 }
 """
+
+# The token every workflow's GITHUB_TOKEN acts as. Its comments could be any
+# workflow's, so none of them count as this reviewer's own.
+SHARED_ACTIONS_LOGINS = {"github-actions", "github-actions[bot]"}
 
 # Characters of one comment sent to the model; the rest is cut.
 THREAD_COMMENT_CHARS = 2000
@@ -461,9 +469,12 @@ def fetch_threads(cfg):
     """The PR's review threads with their comments, oldest first.
 
     Each is {path, line, resolved, outdated, comments: [{author, mine, body}],
-    more}, where `mine` marks comments by the token's own identity when that
-    is a bot (this reviewer, run as the review App; a person's token running
-    it by hand marks nothing) and `more` counts comments past the first 30. Failures are logged, not fatal: the review goes ahead without.
+    more}. `mine` marks comments by the token's own identity when that is a
+    bot: this reviewer, run as the review App. A person's token running it by
+    hand marks nothing, and nor does the shared github-actions token, which
+    every workflow posts as. A long thread keeps its opening comment and its
+    newest 29, the replies most worth reading; `more` counts the ones between,
+    left out. Failures are logged, not fatal: the review goes ahead without.
     """
     if cfg["thread_budget"] <= 0:
         return []
@@ -472,10 +483,13 @@ def fetch_threads(cfg):
     try:
         for _ in range(10):  # up to 500 threads
             data = graphql(cfg, THREADS_QUERY, {"owner": owner, "name": name, "pr": cfg["pr"], "after": after})
+            shared = ((data.get("viewer") or {}).get("login") or "") in SHARED_ACTIONS_LOGINS
             page = (((data.get("repository") or {}).get("pullRequest") or {}).get("reviewThreads") or {})
             for t in page.get("nodes") or []:
-                comments = (t.get("comments") or {})
-                nodes = comments.get("nodes") or []
+                opening = t.get("opening") or {}
+                nodes = list(opening.get("nodes") or [])
+                ids = {c.get("id") for c in nodes}
+                nodes += [c for c in (t.get("latest") or {}).get("nodes") or [] if c.get("id") not in ids]
                 threads.append({
                     "path": t.get("path") or "",
                     "line": t.get("line") or t.get("originalLine"),
@@ -483,11 +497,11 @@ def fetch_threads(cfg):
                     "outdated": bool(t.get("isOutdated")),
                     "comments": [{
                         "author": (c.get("author") or {}).get("login") or "ghost",
-                        "mine": bool(c.get("viewerDidAuthor"))
+                        "mine": not shared and bool(c.get("viewerDidAuthor"))
                                 and (c.get("author") or {}).get("__typename") == "Bot",
                         "body": str(c.get("body") or "").strip(),
                     } for c in nodes],
-                    "more": max(int(comments.get("totalCount") or 0) - len(nodes), 0),
+                    "more": max(int(opening.get("totalCount") or 0) - len(nodes), 0),
                 })
             info = page.get("pageInfo") or {}
             if not info.get("hasNextPage"):
@@ -506,14 +520,14 @@ def thread_block(t):
         state += ", outdated: the code it was on has changed since"
     where = f"{t['path']}:{t['line']}" if t["line"] else t["path"]
     out = [f"### {where} ({state})"]
-    for c in t["comments"]:
+    for i, c in enumerate(t["comments"]):
         body = c["body"]
         if len(body) > THREAD_COMMENT_CHARS:
             body = body[:THREAD_COMMENT_CHARS] + " [... cut]"
         who = f"{c['author']} (you, in an earlier review)" if c["mine"] else c["author"]
         out.append(bullet(f"{who}: {body}"))
-    if t["more"]:
-        out.append(f"- [{t['more']} more repl{'ies' if t['more'] != 1 else 'y'} not shown]")
+        if i == 0 and t["more"]:  # the gap is between the opening comment and the newest replies
+            out.append(f"- [{t['more']} earlier repl{'ies' if t['more'] != 1 else 'y'} not shown]")
     return "\n".join(out) + "\n"
 
 
@@ -590,21 +604,37 @@ def file_block(f, rendered):
     return f"{header}\n{rendered}\n"
 
 
-def chunk_files(blocks, budget):
+TRUNCATED_NOTE = "\n[... truncated: the rest of this file's diff was not reviewed]\n"
+
+
+def chunk_files(blocks, budget, extra=None, extra_cap=None, floor=0):
     """Pack file blocks into requests of at most `budget` characters.
 
     The whole diff in one request if it fits; otherwise whole files per
     request, in order. A single file over the budget is truncated.
+
+    `extra` maps a path to what its request needs besides the diff (its
+    earlier threads). A request reserves the sum over its own files, up to
+    `extra_cap`, so threads on one file don't shrink every other request.
+    The diff in a request always gets at least `floor`.
     """
-    chunks, cur, size = [], [], 0
+    extra = extra or {}
+    cap = float("inf") if extra_cap is None else extra_cap
+
+    def room(reserved):
+        return max(budget - min(reserved, cap), floor)
+
+    chunks, cur, size, reserved = [], [], 0, 0
     for path, text in blocks:
-        if len(text) > budget:
-            text = text[:budget] + "\n[... truncated: the rest of this file's diff was not reviewed]\n"
-        if cur and size + len(text) > budget:
+        need = extra.get(path, 0)
+        if len(text) > room(need):
+            text = text[:room(need)] + TRUNCATED_NOTE
+        if cur and size + len(text) > room(reserved + need):
             chunks.append(cur)
-            cur, size = [], 0
+            cur, size, reserved = [], 0, 0
         cur.append((path, text))
         size += len(text)
+        reserved += need
     if cur:
         chunks.append(cur)
     return chunks
@@ -1033,10 +1063,12 @@ def dismiss_stale_change_requests(cfg, posted):
     GitHub counts each reviewer's latest APPROVE or REQUEST_CHANGES, and a
     later COMMENT doesn't replace it, so a change request would outlive the
     push that fixed it. Only reviews by the identity that just posted are
-    touched, never anyone else's. Failures are logged, not fatal.
+    touched, never anyone else's. Posting as the shared github-actions token
+    touches none: every workflow posts as that, so its change requests could
+    be anyone's. Failures are logged, not fatal.
     """
     me = (posted.get("user") or {}).get("login")
-    if not me:
+    if not me or me in SHARED_ACTIONS_LOGINS:
         return
     base = f"/repos/{cfg['repo']}/pulls/{cfg['pr']}/reviews"
     try:
@@ -1248,9 +1280,12 @@ def review_pr(cfg, pr):
         log(f"{len(threads)} thread(s) on the PR, {n_open} open; {n_all} on reviewed files fit "
             f"({len(all_threads):,} chars)")
 
-    # The guidance and threads go in every request, so the diff gets what's left.
-    diff_budget = max(cfg["budget"] - len(guidance) - len(all_threads) - 6000, cfg["budget"] // 2)
-    chunks = chunk_files(blocks, diff_budget)
+    # The guidance goes in every request; each request carries only the
+    # threads on its own files, so it reserves room for those alone.
+    per_file = {p: len(threads_text(threads, {p}, cfg["thread_budget"])[0]) for p in commentable} \
+        if threads else {}
+    chunks = chunk_files(blocks, cfg["budget"] - len(guidance) - 6000, per_file,
+                         extra_cap=cfg["thread_budget"] + 200, floor=cfg["budget"] // 2)
     log(f"reviewing {len(blocks)} files in {len(chunks)} request(s); skipped {len(skipped)}; "
         f"guidance: {', '.join(guidance_files) or 'none'}")
     reviews, context_files, timings, threads_read = [], [], [], 0
@@ -1278,7 +1313,7 @@ def review_pr(cfg, pr):
     # Approve only what was seen whole: nothing truncated, no file GitHub
     # couldn't diff, and no more than the API lists (3000 files).
     complete = (
-        not any(len(t) > diff_budget for _, t in blocks)
+        not any(t.endswith(TRUNCATED_NOTE) for chunk in chunks for _, t in chunk)
         and not any(why.startswith("binary or too large") for _, why in skipped)
         and len(files) < 3000
     )
