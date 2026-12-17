@@ -12,10 +12,10 @@ on:
 
 jobs:
   review:
-    uses: biwbass/llm-reviewer/.github/workflows/review.yml@9244c56501229989fc1706f84a2d1d3883df8b20 # v1.3.0
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@8c7292431730e7c3495ea913aed1236fc841bdd0 # v1.4.0
     # Lets the review approve or request changes, not just comment.
     with:
-      reviewer-ref: 9244c56501229989fc1706f84a2d1d3883df8b20 # v1.3.0, keep in step with uses: above
+      reviewer-ref: 8c7292431730e7c3495ea913aed1236fc841bdd0 # v1.4.0, keep in step with uses: above
       verdicts: true
     permissions:
       contents: read
