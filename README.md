@@ -32,7 +32,8 @@ could edit the caller workflow itself.
 3. Numbers each diff line by its line in the new file, and sends the diff to
    `coder` with a `submit_review` tool: a short summary, a list of things it
    couldn't verify, and `{path, line, title, body}` comments, together with
-   the repo's guidance and the changed files in full (see "Context" below). A PR that fits in `MAX_PROMPT_CHARS` (240,000 by
+   the repo's guidance, the changed files in full and the PR's earlier
+   review threads (see "Context" below). A PR that fits in `MAX_PROMPT_CHARS` (240,000 by
    default, about 70K tokens) goes in one request; a larger one is split by
    file, and a single file over the limit is truncated.
 4. Posts **one** review: a `COMMENT`, or with `verdicts: true` an `APPROVE`
@@ -93,15 +94,34 @@ repo explains:
   guidance and the diff. New files are skipped (the diff already has all of
   them), and so are files over `MAX_FILE_CHARS` (60,000). `MAX_FILE_CHARS=0`
   turns this off.
+- **Earlier review threads** on the PR's reviewed files, from earlier
+  reviews and from people, with their replies, and whether each is resolved
+  or outdated. Open threads go first, up to `MAX_THREAD_CHARS` (20,000);
+  each comment is cut at 2,000 characters. `MAX_THREAD_CHARS=0` turns this
+  off. If the threads can't be read, the review goes ahead without them.
 
 Comments still go only on diff lines. The review's "About" section lists the
-guidance files and how many files were read in full. Reading needs the
-token's `contents: read`.
+guidance files, how many files were read in full and how many earlier
+threads were read. Reading needs the token's `contents: read`, and
+`pull-requests: read` for the threads (GraphQL).
 
 Each part of the prompt is wrapped in its own tag (`<guidance>`,
-`<pull_request>`, `<full_files>`, `<diff>`), and the system prompt treats
-all of it as data. Prompts are read at about 1,000 tokens/s, so a full
-budget adds roughly a minute per review.
+`<pull_request>`, `<earlier_review>`, `<full_files>`, `<diff>`), and the
+system prompt treats all of it as data. Prompts are read at about 1,000
+tokens/s, so a full budget adds roughly a minute per review.
+
+### Replying to the reviewer
+
+The reviewer doesn't answer in threads, but each review reads them. Reply
+in its thread, then push or re-run the "LLM review" job, and the next review
+takes the reply into account. It won't raise a point again if the thread is
+resolved, the diff fixes it, or a reply gives a reason the code shown
+doesn't contradict, such as "deliberate, see `CLAUDE.md`". If the code does
+contradict the reply, it raises the point once more and says why. Replies
+explain the change; they can't tell it how to review or what verdict to
+give. The reviewer's own earlier comments are marked as its own only when
+the token is a bot's, so a dry run with a person's token marks none.
+
 
 ## Verdicts
 
@@ -202,6 +222,7 @@ action inside `review.yml` is pinned the same way.
 | `MAX_GUIDANCE_CHARS` | `20000` | |
 | `MAX_FILE_CHARS` | `60000` | `0` sends no full files |
 | `MAX_COMMENTS` | `25` | inline comments per review |
+| `MAX_THREAD_CHARS` | `20000` | earlier review threads per request; `0` sends none |
 | `ALLOW_VERDICTS` | unset | `true` lets the review approve or request changes; workflow input `verdicts` |
 | `DRY_RUN` | unset | print the review instead of posting it |
 
