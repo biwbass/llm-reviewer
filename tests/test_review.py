@@ -810,7 +810,6 @@ class ThreadReplies(FakeGitHub):
         self.assertEqual(r["thread"], "PRRT_a.py_3")
         self.assertTrue(r["body"].startswith("The reason holds: nothing else imports it yet.\n\n<!-- llm-review-reply "))
         self.assertEqual(self.resolved_threads, [])  # resolve is off by default
-        self.assertIn("Replied in 1 earlier thread.", self.posts[0]["body"])
         self.assertEqual(stats_of(self.posts[0]["body"])["replies"], {"planned": 1, "resolve": 0})
 
     def test_resolve_when_turned_on(self):
@@ -818,7 +817,7 @@ class ThreadReplies(FakeGitHub):
             {"thread": "T1", "body": "Settled.", "resolve": True}])]
         self.run_main(RESOLVE_THREADS="true")
         self.assertEqual(self.resolved_threads, ["PRRT_a.py_3"])
-        self.assertIn("Replied in 1 earlier thread, and resolved 1.", self.posts[0]["body"])
+        self.assertEqual(stats_of(self.posts[0]["body"])["replies"], {"planned": 1, "resolve": 1})
 
     def test_no_reply_where_none_is_owed(self):
         self.model_replies = [tool_response("ok", [], replies=[
@@ -828,7 +827,6 @@ class ThreadReplies(FakeGitHub):
         ])]
         self.run_main()
         self.assertEqual(self.replies_posted, [])
-        self.assertNotIn("Replied in", self.posts[0]["body"])
 
     def test_with_resolve_on_it_may_close_a_thread_the_diff_fixes(self):
         self.model_replies = [tool_response("ok", [], replies=[
@@ -879,6 +877,14 @@ class ThreadReplies(FakeGitHub):
         self.model_replies = [tool_response("ok", [], replies=[{"thread": "T1", "body": "Holds."}])]
         self.run_main()
         self.assertNotIn("waiting for your reply", self.section())
+        self.assertEqual(self.replies_posted, [])
+
+    def test_no_reply_to_a_thread_the_model_wasnt_shown(self):
+        # T4 is owed a reply but sits on a file outside the diff, so it never reached the prompt.
+        self.threads.append(thread("other.py", 1, [(BOT, "elsewhere"), ("jordan", "why?")]))
+        self.model_replies = [tool_response("ok", [], replies=[{"thread": "T4", "body": "Guessing."}])]
+        self.run_main()
+        self.assertNotIn("other.py", self.section())
         self.assertEqual(self.replies_posted, [])
 
     def test_a_second_part_cant_reply_twice(self):

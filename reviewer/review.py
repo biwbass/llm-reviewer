@@ -1074,7 +1074,8 @@ def plan_replies(cfg, threads, reviews):
     Only in the reviewer's own open threads: one owed a reply (someone has
     answered since its last word), or, with resolve on, one this diff fixes
     and that it closes. One reply per thread, the first part's; capped at
-    `max_replies`. `resolve` stays only if resolving is on.
+    `max_replies`. `resolve` stays only if resolving is on. A reply counts
+    only for a thread that was in that part's prompt.
     """
     by_ref = {t["ref"]: t for t in threads if t.get("ref")}
     plan, seen = [], set()
@@ -1083,8 +1084,8 @@ def plan_replies(cfg, threads, reviews):
             continue
         for rep in r.get("replies") or []:
             t = by_ref.get(rep["thread"])
-            if t is None or rep["thread"] in seen:
-                log(f"reply to {rep['thread']} dropped: no such thread, or a second reply")
+            if t is None or rep["thread"] not in r.get("shown", ()) or rep["thread"] in seen:
+                log(f"reply to {rep['thread']} dropped: not a thread this part was shown, or a second reply")
                 continue
             resolve = rep["resolve"] and cfg["resolve_threads"]
             if not (t.get("owed") or (t.get("closable") and resolve)):
@@ -1133,7 +1134,7 @@ def post_replies(cfg, plan):
 
 
 def build_review(cfg, reviews, commentable, reviewed, skipped, parts, guidance_files=(), context_files=(),
-                 complete=True, threads_read=0, plan=()):
+                 complete=True, threads_read=0):
     placed, kept, unplaced = [], [], []
     for r in reviews:
         for c in r["comments"]:
@@ -1190,10 +1191,6 @@ def build_review(cfg, reviews, commentable, reviewed, skipped, parts, guidance_f
         about.append(f"Read {len(context_files)} changed file{'s' if len(context_files) != 1 else ''} in full for context.")
     if threads_read:
         about.append(f"Read {threads_read} earlier review thread{'s' if threads_read != 1 else ''} on this PR.")
-    if plan:
-        n_res = sum(1 for p in plan if p["resolve"])
-        about.append(f"Replied in {len(plan)} earlier thread{'s' if len(plan) != 1 else ''}"
-                     + (f", and resolved {n_res}." if n_res else "."))
     if skipped:
         about.append("Skipped: " + ", ".join(f"`{p}` ({why})" for p, why in skipped) + ".")
     if cfg["allow_verdicts"] and not complete:
@@ -1633,6 +1630,9 @@ def review_pr(cfg, pr):
                           i, len(chunks))
             timings.append(time.monotonic() - part_started)
             log_part_review(r)
+            # The threads this part's model actually saw: a reply may only go
+            # to one of these, never to a T-number it guessed.
+            r["shown"] = set(re.findall(r"^### (T\d+) · ", part_threads, re.M))
             reviews.append(r)
     # Approve only what was seen whole: nothing truncated, no file GitHub
     # couldn't diff, and no more than the API lists (3000 files).
@@ -1646,7 +1646,7 @@ def review_pr(cfg, pr):
     with group("Building the review"):
         plan = plan_replies(cfg, threads, reviews)
         body, comments, event = build_review(cfg, reviews, commentable, len(blocks), skipped, len(chunks),
-                                             guidance_files, context_files, complete, threads_read, plan)
+                                             guidance_files, context_files, complete, threads_read)
         log(f"event: {event}; {len(comments)} inline comment(s)")
     with group("Review body"):
         log_untrusted(body)
