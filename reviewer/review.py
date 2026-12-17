@@ -49,6 +49,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 GITHUB_API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 DEFAULT_BASE_URL = "http://llm-router.llm-router.svc.cluster.local:4000/v1"
@@ -58,6 +59,14 @@ DEFAULT_BASE_URL = "http://llm-router.llm-router.svc.cluster.local:4000/v1"
 RETRY_STATUSES = {502, 503, 504}
 RETRY_ATTEMPTS = 3
 RETRY_BACKOFF_S = 30
+
+# GitHub's own blips: a 5xx or a dropped connection, retried a few times with
+# a short backoff. Reads and updates are simply sent again. A POST that
+# creates something (the review, the check run) first looks for what the
+# failed request may have created, so a retry can't post it twice (#28).
+GITHUB_RETRY_STATUSES = {500, 502, 503, 504}
+GITHUB_ATTEMPTS = 3
+GITHUB_BACKOFF_S = 5
 
 # The repo's own notes for reviewers and agents, read from the PR's *base*
 # commit: a PR can't change the guidance it is reviewed against. All that
@@ -318,22 +327,63 @@ def http_json(method, url, headers, body=None, timeout=60):
     return json.loads(raw) if raw else None
 
 
-def github(method, path, token, body=None):
-    return http_json(
-        method,
-        GITHUB_API + path,
-        {
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "llm-reviewer",
-        },
-        body,
-    )
+def transient(e):
+    """A GitHub failure worth another try: a 5xx, or no answer at all."""
+    if isinstance(e, HTTPFailure):
+        return e.status in GITHUB_RETRY_STATUSES
+    return isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError))
+
+
+def retrying(what, call, find=None):
+    """`call()`, retried on a transient failure.
+
+    `find`, for a request that creates something, is asked first before each
+    retry: if it returns what the failed request created after all, that is
+    the result, and nothing is sent again.
+    """
+    for attempt in range(1, GITHUB_ATTEMPTS + 1):
+        try:
+            return call()
+        except (HTTPFailure, urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            if not transient(e) or attempt == GITHUB_ATTEMPTS:
+                raise
+            wait = GITHUB_BACKOFF_S * attempt
+            log(f"{what}: {e}; retrying in {wait}s")
+            time.sleep(wait)
+            if find is not None:
+                found = find()
+                if found is not None:
+                    log(f"{what}: it went through after all; not sending it again")
+                    return found
+    raise AssertionError("unreachable")
+
+
+def github(method, path, token, body=None, find=None):
+    """A GitHub REST call. GETs, PATCHes, PUTs and DELETEs are retried on a
+    transient failure; a POST only when given `find` (see `retrying`)."""
+    def call():
+        return http_json(
+            method,
+            GITHUB_API + path,
+            {
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "llm-reviewer",
+            },
+            body,
+        )
+    if method == "POST" and find is None:
+        return call()
+    return retrying(f"{method} {path.split('?')[0]}", call, find)
 
 
 def github_raw(path, token):
     """A file's raw bytes from the contents API, or None if it isn't there."""
+    return retrying(f"GET {path.split('?')[0]}", lambda: _github_raw(path, token))
+
+
+def _github_raw(path, token):
     req = urllib.request.Request(GITHUB_API + path, headers={
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github.raw+json",
@@ -456,10 +506,11 @@ THREAD_COMMENT_CHARS = 2000
 
 def graphql(cfg, query, variables):
     url = os.environ.get("GITHUB_GRAPHQL_URL") or GITHUB_API.rstrip("/") + "/graphql"
-    resp = http_json("POST", url, {
+    # Queries only read, so they are retried like a GET.
+    resp = retrying("GraphQL query", lambda: http_json("POST", url, {
         "Authorization": f"Bearer {cfg['token']}",
         "User-Agent": "llm-reviewer",
-    }, {"query": query, "variables": variables})
+    }, {"query": query, "variables": variables}))
     if resp.get("errors"):
         raise ValueError("GraphQL: " + "; ".join(str(e.get("message", e)) for e in resp["errors"])[:500])
     return resp["data"]
@@ -1002,24 +1053,39 @@ def post_review(cfg, head_sha, body, comments, event="COMMENT", stats=None):
     `stats`, if given, is appended as a hidden block on every attempt, with
     the event and inline count of that attempt, so it records what was
     actually posted.
+
+    A 5xx or a dropped connection is retried, but first the PR's reviews are
+    searched for this run's hidden marker: GitHub sometimes stores a review
+    and still answers 500, and a blind retry would post it twice.
     """
     path = f"/repos/{cfg['repo']}/pulls/{cfg['pr']}/reviews"
     payload = {"commit_id": head_sha, "event": event, "body": body, "comments": comments}
+    marker = f"\n\n<!-- llm-review-post {uuid.uuid4().hex} -->"
 
     def with_stats():
         if stats is None:
-            return payload
+            return dict(payload, body=payload["body"] + marker)
         total = stats["comments"]["total"]
         stats["comments"].update(inline=len(payload["comments"]), body=total - len(payload["comments"]))
         stats["posted_as"] = payload["event"]
-        return dict(payload, body=payload["body"] + stats_block(stats))
+        return dict(payload, body=payload["body"] + marker + stats_block(stats))
+
+    def find():
+        for page in range(1, 11):
+            batch = github("GET", f"{path}?per_page=100&page={page}", cfg["token"])
+            for r in batch:
+                if marker.strip() in (r.get("body") or ""):
+                    return r
+            if len(batch) < 100:
+                return None
+        return None
 
     if cfg["dry_run"]:
         print(json.dumps(with_stats(), indent=2))
         return None, len(comments)
     while True:
         try:
-            return github("POST", path, cfg["token"], with_stats()), len(payload["comments"])
+            return github("POST", path, cfg["token"], with_stats(), find=find), len(payload["comments"])
         except HTTPFailure as e:
             if e.status != 422:
                 raise
@@ -1152,13 +1218,23 @@ def start_check(cfg, head_sha):
     if the token can't post checks (the review still goes ahead)."""
     if cfg["dry_run"]:
         return None
+    # Tags this run's check, so a retry after a 5xx can find one that was
+    # created anyway instead of opening a second.
+    external_id = uuid.uuid4().hex
+
+    def find():
+        runs = github("GET", f"/repos/{cfg['repo']}/commits/{head_sha}/check-runs"
+                             f"?check_name={urllib.parse.quote(CHECK_NAME)}&per_page=100", cfg["token"])
+        return next((r for r in (runs or {}).get("check_runs") or [] if r.get("external_id") == external_id), None)
+
     try:
         run = github("POST", f"/repos/{cfg['repo']}/check-runs", cfg["token"], {
             "name": CHECK_NAME,
             "head_sha": head_sha,
             "status": "in_progress",
+            "external_id": external_id,
             "output": {"title": "Reviewing", "summary": "The local model is reviewing this commit."},
-        })
+        }, find=find)
         return run["id"]
     except HTTPFailure as e:
         log(f"couldn't open the {CHECK_NAME} check ({e}); reviewing without it")

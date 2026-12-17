@@ -216,6 +216,15 @@ Each run posts an **`LLM review`** check on the PR's head commit, from the
 A change request only happens with `verdicts: true`, so a repo that gates on
 the check should turn verdicts on too.
 
+**GitHub's own errors.** A 5xx or a dropped connection on a GitHub call is
+retried up to 3 times, 5 and 10 seconds apart, so a blip doesn't throw away
+the model's work. Reads and updates are simply sent again. Posting the
+review and opening the check first look for what the failed request may
+have created: each review carries a hidden `<!-- llm-review-post ... -->`
+marker and each check run an `external_id`, so a retry never posts twice.
+A 4xx isn't retried. If GitHub is still failing after 3 tries, the check
+fails as "Not reviewed"; re-run the job.
+
 **No review from the model.** Sometimes the model spends its whole output
 budget (16,384 tokens) thinking and never calls `submit_review`: no tool
 call, and no text or only text cut off at the limit. That part is asked
