@@ -116,9 +116,23 @@ tokens/s, so a full budget adds roughly a minute per review.
 
 ### Replying to the reviewer
 
-The reviewer doesn't answer in threads, but each review reads them. Reply
-in its thread, then push or re-run the "LLM review" job, and the next review
-takes the reply into account. It won't raise a point again if the thread is
+Reply in the reviewer's thread, then push or re-run the "LLM review" job.
+The next review reads the reply and answers it in the thread (#30): one to
+three sentences saying whether the point is settled (the diff fixes it, or
+the reason holds) or not, and why. It replies only in its own open threads
+where someone has answered since its last comment, never in a person's
+thread or to another bot, at most once per thread per run and at most
+`MAX_REPLIES` (10) a run. Replies go out after the review, carry a hidden
+`<!-- llm-review-reply ... -->` marker so a retry can't post one twice, and
+a reply that fails is logged without failing the check.
+
+With the workflow input `resolve-threads: true`, it also resolves its own
+thread when the point is settled, and may close an unanswered thread of its
+own that the push fixed, with a one-line reply saying how. Off by default:
+a resolved thread folds away on GitHub, so turn it on once the replies have
+earned it.
+
+The next review also takes the reply into account. It won't raise a point again if the thread is
 resolved, the diff fixes it, or a reply gives a reason the code shown
 doesn't contradict, such as "deliberate, see `CLAUDE.md`". If the code does
 contradict the reply, it raises the point once more and says why. Replies
@@ -146,6 +160,7 @@ reading Actions logs (biwbass/llm-reviewer#20):
 | `model`, `served_by` | the router model asked for, and the model that answered |
 | `parts` | parts the diff was split into; a part asked again after an empty reply counts once (the extra request is in `retries`) |
 | `not_reviewed` | parts the model returned no review for, even when asked again |
+| `replies` | `planned`: thread replies the review decided to post; `resolve`: how many of those also resolve the thread |
 | `complete` | whether the whole diff was seen (false when `not_reviewed` > 0) |
 | `verdict`, `posted_as` | the event the review decided, and the one GitHub accepted (a refused verdict is posted as `COMMENT`) |
 | `files` | `reviewed`, `skipped`, `in_full` |
@@ -284,6 +299,8 @@ action inside `review.yml` is pinned the same way.
 | `MAX_COMMENTS` | `25` | inline comments per review |
 | `MAX_THREAD_CHARS` | `20000` | earlier review threads per request; `0` sends none |
 | `ALLOW_VERDICTS` | unset | `true` lets the review approve or request changes; workflow input `verdicts` |
+| `RESOLVE_THREADS` | unset | `true` lets it resolve its own threads when the point is settled; workflow input `resolve-threads` |
+| `MAX_REPLIES` | `10` | thread replies per run |
 | `DRY_RUN` | unset | print the review instead of posting it |
 
 ## Running it by hand
