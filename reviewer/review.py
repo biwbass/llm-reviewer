@@ -210,8 +210,9 @@ REVIEW_TOOL = {
                 },
                 "replies": {
                     "type": "array",
-                    "description": "Replies in your own earlier threads, by their T-number. Only threads marked "
-                                   "\"waiting for your reply\"; empty if none.",
+                    "description": "Replies in your own earlier threads, by their T-number: threads marked "
+                                   "\"waiting for your reply\", or marked \"yours: you may close it\" when this "
+                                   "diff fixes the point. Empty if none.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -219,7 +220,9 @@ REVIEW_TOOL = {
                             "body": {"type": "string", "description": "One to three short sentences."},
                             "resolve": {"type": "boolean",
                                         "description": "True if the point is settled: the diff fixes it, or "
-                                                       "the reply gives a reason the code doesn't contradict."},
+                                                       "the reply gives a reason the code doesn't contradict. On "
+                                                       "a \"you may close it\" thread, always true: reply there "
+                                                       "only when this diff fixes it."},
                         },
                         "required": ["thread", "body"],
                     },
