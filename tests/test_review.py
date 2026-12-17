@@ -777,6 +777,16 @@ class NoReview(FakeGitHub):
         self.assertIn("part one fine", body)
         self.assertEqual(self.check()["conclusion"], "failure")
 
+    def test_a_change_request_keeps_its_verdict_in_the_headline(self):
+        self.repo_files.clear()
+        self.model_replies = [tool_response("bug", [{"path": "a.py", "line": 3, "body": "broken"}],
+                                            verdict="request_changes"),
+                              empty_response(), empty_response()]
+        self.run_main(ALLOW_VERDICTS="true", MAX_PROMPT_CHARS="150", MAX_GUIDANCE_CHARS="1")
+        self.assertEqual(self.posts[0]["event"], "REQUEST_CHANGES")
+        self.assertIn("**Changes requested** · 1 of 2 parts not reviewed · 1 comment", self.posts[0]["body"])
+        self.assertEqual(self.check()["output"]["title"], "Changes requested")
+
 
 def with_timings(resp, prompt_n, prompt_ms, predicted_n, predicted_ms, prompt_tokens=None, completion_tokens=None):
     resp = dict(resp)

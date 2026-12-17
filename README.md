@@ -144,7 +144,7 @@ reading Actions logs (biwbass/llm-reviewer#20):
 | `v` | schema version, `1` |
 | `head` | the commit reviewed |
 | `model`, `served_by` | the router model asked for, and the model that answered |
-| `parts` | requests the review took |
+| `parts` | parts the diff was split into; a part asked again after an empty reply counts once (the extra request is in `retries`) |
 | `not_reviewed` | parts the model returned no review for, even when asked again |
 | `complete` | whether the whole diff was seen (false when `not_reviewed` > 0) |
 | `verdict`, `posted_as` | the event the review decided, and the one GitHub accepted (a refused verdict is posted as `COMMENT`) |

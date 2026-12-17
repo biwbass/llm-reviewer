@@ -912,7 +912,7 @@ def headline(cfg, event, n_comments, n_unverified, not_reviewed=0, parts=1):
     if not counts:
         counts.append("nothing to raise")
     text = " · ".join(counts)
-    if not_reviewed:
+    if not_reviewed and not (cfg["allow_verdicts"] and event != "COMMENT"):
         return f"**{text[0].upper() + text[1:]}**"
     if cfg["allow_verdicts"]:
         return f"**{HEADLINES.get(event, 'Reviewed')}** · {text}"
