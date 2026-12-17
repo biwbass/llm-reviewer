@@ -43,6 +43,7 @@ could edit the caller workflow itself.
    what the model couldn't verify. Each inline comment starts with its title
    in bold. `@`
    mentions in the model's output are defanged, so it can't ping anyone.
+   The body ends with a hidden stats block (see "Review stats" below).
 
 A new push to the PR cancels the review still running for the old head
 (`concurrency: review-<PR number>`).
@@ -122,6 +123,37 @@ explain the change; they can't tell it how to review or what verdict to
 give. The reviewer's own earlier comments are marked as its own only when
 the token is a bot's, so a dry run with a person's token marks none.
 
+
+## Review stats
+
+Every posted review ends with a hidden HTML comment holding the run's figures
+as one line of JSON, so metrics can be collected across reviews without
+reading Actions logs (biwbass/llm-reviewer#20):
+
+```
+<!-- llm-review-stats {"comments":{"body":1,"inline":2,"total":3},...} -->
+```
+
+| Key | |
+|---|---|
+| `v` | schema version, `1` |
+| `head` | the commit reviewed |
+| `model`, `served_by` | the router model asked for, and the model that answered |
+| `parts` | requests the review took |
+| `complete` | whether the whole diff was seen |
+| `verdict`, `posted_as` | the event the review decided, and the one GitHub accepted (a refused verdict is posted as `COMMENT`) |
+| `files` | `reviewed`, `skipped`, `in_full` |
+| `threads_read` | earlier review threads sent to the model |
+| `comments` | `total`, and how many went `inline` or into the `body` |
+| `unverified` | things it couldn't verify |
+| `tokens` | `in`, `out`, from the API's `usage` |
+| `tok_per_s` | `generating` and `reading`, from llama-server's `timings`, summed over all parts. `null` if the server sent none |
+| `seconds` | `total` for the run, `model` for the requests, and `waiting`: request time outside llama-server's own work (GPU wake, queueing, network). `null` without timings |
+| `retries` | model requests retried |
+
+The same figures go to the run's annotation and job summary, and the log has
+the JSON as a `stats:` line. A new key may be added without bumping `v`.
+Renaming or removing one bumps it.
 
 ## Verdicts
 

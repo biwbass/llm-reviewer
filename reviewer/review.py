@@ -24,6 +24,10 @@ the environment:
                       otherwise it is always a COMMENT
   DRY_RUN             if set, print the review instead of posting it
 
+Each posted review ends with a hidden `<!-- llm-review-stats {...} -->`
+block: the run's figures as JSON (see run_stats), for collecting metrics
+across reviews.
+
 The log goes to stderr, in collapsible groups when run in GitHub Actions,
 where the run's figures also show as an annotation on the run page.
 Re-running a job with debug logging on (RUNNER_DEBUG=1) also logs each
@@ -654,9 +658,11 @@ def ask_model(cfg, user, index, total):
         try:
             resp = http_json("POST", url, headers, body, timeout=cfg["timeout"])
             log(f"model answered part {index}/{total} in {time.monotonic() - started:.0f}s")
-            usage = log_response(resp)
+            usage, timings = log_response(resp)
             review = parse_review(resp)
             review["usage"] = usage
+            review["timings"] = timings
+            review["served_by"] = resp.get("model")
             review["attempts"] = attempt
             return review
         except HTTPFailure as e:
@@ -689,7 +695,7 @@ def log_response(resp):
     usage = dict(resp.get("usage") or {})
     if usage:
         parts.append(f"tokens: {usage.get('prompt_tokens', '?')} in, {usage.get('completion_tokens', '?')} out")
-    timings = resp.get("timings") or {}  # llama-server's own figures
+    timings = dict(resp.get("timings") or {})  # llama-server's own figures
     if timings.get("predicted_per_second"):
         parts.append(f"{timings['predicted_per_second']:.1f} tok/s generating")
     if timings.get("prompt_per_second"):
@@ -703,7 +709,7 @@ def log_response(resp):
     if debug_on():
         with group("Raw model reply (debug)"):
             log_untrusted(json.dumps(msg, indent=2)[:200000])
-    return usage
+    return usage, timings
 
 
 def log_part_review(r):
@@ -902,7 +908,7 @@ def build_review(cfg, reviews, commentable, reviewed, skipped, parts, guidance_f
     return defang("\n".join(body)), placed, event
 
 
-def post_review(cfg, head_sha, body, comments, event="COMMENT"):
+def post_review(cfg, head_sha, body, comments, event="COMMENT", stats=None):
     """Post the review, stepping down on a 422 rather than losing it.
 
     GitHub refuses an APPROVE or REQUEST_CHANGES it doesn't allow (the
@@ -910,15 +916,28 @@ def post_review(cfg, head_sha, body, comments, event="COMMENT"):
     comments on lines that moved. First the verdict becomes a COMMENT, then
     the inline comments move into the body. Returns the posted review and
     how many comments it carries inline.
+
+    `stats`, if given, is appended as a hidden block on every attempt, with
+    the event and inline count of that attempt, so it records what was
+    actually posted.
     """
     path = f"/repos/{cfg['repo']}/pulls/{cfg['pr']}/reviews"
     payload = {"commit_id": head_sha, "event": event, "body": body, "comments": comments}
+
+    def with_stats():
+        if stats is None:
+            return payload
+        total = stats["comments"]["total"]
+        stats["comments"].update(inline=len(payload["comments"]), body=total - len(payload["comments"]))
+        stats["posted_as"] = payload["event"]
+        return dict(payload, body=payload["body"] + stats_block(stats))
+
     if cfg["dry_run"]:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(with_stats(), indent=2))
         return None, len(comments)
     while True:
         try:
-            return github("POST", path, cfg["token"], payload), len(payload["comments"])
+            return github("POST", path, cfg["token"], with_stats()), len(payload["comments"])
         except HTTPFailure as e:
             if e.status != 422:
                 raise
@@ -939,6 +958,66 @@ def post_review(cfg, head_sha, body, comments, event="COMMENT"):
                 payload.update(body=insert_before_about(payload["body"], extra), comments=[])
             else:
                 raise
+
+
+STATS_MARKER = "llm-review-stats"
+STATS_VERSION = 1
+
+
+def stats_block(stats):
+    """The run's figures as a hidden HTML comment at the end of the review.
+
+    One line of JSON after the marker. "-->" can only occur inside a string
+    (a model name, say), where it's escaped so the comment can't end early.
+    """
+    text = json.dumps(stats, separators=(",", ":"), sort_keys=True).replace("-->", "--\\u003e")
+    return f"\n\n<!-- {STATS_MARKER} {text} -->"
+
+
+def ratio(n, ms):
+    return round(n / (ms / 1000), 1) if n and ms else None
+
+
+def run_stats(cfg, head_sha, reviews, part_seconds, *, event, complete, reviewed, skipped, in_full,
+              threads_read, n_comments, n_unverified, total_seconds):
+    """Per-review figures for the stats block, the annotation and the summary.
+
+    Speeds come from llama-server's own timings, summed over every part, so a
+    multi-part review gets its true average: generating is output tokens per
+    second of generation, reading is prompt tokens per second of prompt
+    processing (cached prompt tokens aren't counted). `waiting` is the time
+    requests spent outside llama-server's work: waking the GPU, queueing and
+    the network. Speeds and waiting are null when a part had no timings (a
+    server other than llama-server).
+    """
+    usage = [r.get("usage") or {} for r in reviews]
+    timings = [r.get("timings") or {} for r in reviews]
+    have_timings = bool(timings) and all(t.get("predicted_ms") is not None for t in timings)
+    sums = {k: sum(float(t.get(k) or 0) for t in timings)
+            for k in ("prompt_n", "prompt_ms", "predicted_n", "predicted_ms")}
+    model_s = sum(part_seconds)
+    return {
+        "v": STATS_VERSION,
+        "head": head_sha,
+        "model": cfg["model"],
+        "served_by": next((r["served_by"] for r in reviews if r.get("served_by")), None),
+        "parts": len(reviews),
+        "complete": complete,
+        "verdict": event,          # what the review decided
+        "posted_as": event,        # what GitHub accepted; set again by post_review
+        "files": {"reviewed": reviewed, "skipped": skipped, "in_full": in_full},
+        "threads_read": threads_read,
+        "comments": {"total": n_comments, "inline": 0, "body": n_comments},
+        "unverified": n_unverified,
+        "tokens": {"in": sum(int(u.get("prompt_tokens") or 0) for u in usage),
+                   "out": sum(int(u.get("completion_tokens") or 0) for u in usage)},
+        "tok_per_s": {"generating": ratio(sums["predicted_n"], sums["predicted_ms"]) if have_timings else None,
+                      "reading": ratio(sums["prompt_n"], sums["prompt_ms"]) if have_timings else None},
+        "seconds": {"total": round(total_seconds, 1), "model": round(model_s, 1),
+                    "waiting": round(max(model_s - (sums["prompt_ms"] + sums["predicted_ms"]) / 1000, 0), 1)
+                    if have_timings else None},
+        "retries": sum(r.get("attempts", 1) - 1 for r in reviews),
+    }
 
 
 def insert_before_about(body, lines):
@@ -1015,7 +1094,7 @@ def finish_check(cfg, check_id, conclusion, title, summary):
 
 
 def review_stats(n_total, n_inline, n_unverified, reviewed, skipped, in_full, requests, seconds,
-                 tokens_in, tokens_out, retries, posted):
+                 tokens_in, tokens_out, retries, posted, tok_per_s=None, waiting=None):
     """The run at a glance, a few short lines, for the annotation card."""
     def n(k, word):
         return f"{k} {word}{'s' if k != 1 else ''}"
@@ -1030,9 +1109,25 @@ def review_stats(n_total, n_inline, n_unverified, reviewed, skipped, in_full, re
     if retries:
         model += f", {n(retries, 'retry').replace('retrys', 'retries')}"
     lines.append(model)
+    speed = speed_text(tok_per_s, waiting)
+    if speed:
+        lines.append(speed)
     if posted and posted.get("html_url"):
         lines.append(posted["html_url"])
     return lines
+
+
+def speed_text(tok_per_s, waiting):
+    """ "66.4 tok/s generating, 922 reading, 41s waiting", or "" if unknown."""
+    tok_per_s = tok_per_s or {}
+    parts = []
+    if tok_per_s.get("generating") is not None:
+        parts.append(f"{tok_per_s['generating']:.1f} tok/s generating")
+    if tok_per_s.get("reading") is not None:
+        parts.append(f"{tok_per_s['reading']:.0f} reading")
+    if waiting is not None:
+        parts.append(f"{waiting:.0f}s waiting")
+    return ", ".join(parts)
 
 
 def check_result(event, posted):
@@ -1113,6 +1208,7 @@ def main():
 
 def review_pr(cfg, pr):
     """Review the PR and post the review. Returns the check's result."""
+    started = time.monotonic()
     files = list_files(cfg)
 
     blocks, commentable, skipped = [], {}, []
@@ -1192,19 +1288,22 @@ def review_pr(cfg, pr):
         log(f"event: {event}; {len(comments)} inline comment(s)")
     with group("Review body"):
         log_untrusted(body)
-    posted, n_inline = post_review(cfg, head_sha, body, comments, event)
+    n_unverified = len({u for r in reviews for u in r.get("unverified") or []})
+    n_total = sum(1 for r in reviews for c in r["comments"] if c["body"])
+    stats = run_stats(cfg, head_sha, reviews, timings, event=event, complete=complete, reviewed=len(blocks),
+                      skipped=len(skipped), in_full=len(context_files), threads_read=threads_read,
+                      n_comments=n_total, n_unverified=n_unverified,
+                      total_seconds=time.monotonic() - started)
+    posted, n_inline = post_review(cfg, head_sha, body, comments, event, stats)
+    log("stats: " + json.dumps(stats, sort_keys=True))
     log(f"posted a {posted['state'] if posted else event} review with {n_inline} inline comment(s)"
         + (f": {posted['html_url']}" if posted and posted.get("html_url") else ""))
     if posted and posted.get("state") != "CHANGES_REQUESTED":
         dismiss_stale_change_requests(cfg, posted)
-    n_unverified = len({u for r in reviews for u in r.get("unverified") or []})
-    n_total = sum(1 for r in reviews for c in r["comments"] if c["body"])
-    tokens_in = sum(int((r.get("usage") or {}).get("prompt_tokens") or 0) for r in reviews)
-    tokens_out = sum(int((r.get("usage") or {}).get("completion_tokens") or 0) for r in reviews)
-    retries = sum(r.get("attempts", 1) - 1 for r in reviews)
     annotate("notice", f"LLM review: {HEADLINES.get(event, 'Reviewed')}", "\n".join(review_stats(
         n_total, n_inline, n_unverified, len(blocks), len(skipped), len(context_files),
-        len(chunks), sum(timings), tokens_in, tokens_out, retries, posted)))
+        len(chunks), sum(timings), stats["tokens"]["in"], stats["tokens"]["out"], stats["retries"], posted,
+        stats["tok_per_s"], stats["seconds"]["waiting"])))
     if not complete:
         annotate("warning", "LLM review incomplete",
                  "Part of the diff wasn't reviewed (truncated, too large to diff, or over 3000 files).")
@@ -1214,6 +1313,9 @@ def review_pr(cfg, pr):
         f"| Review | {posted['state'] if posted else event}"
         + (f" ([link]({posted['html_url']}))" if posted and posted.get("html_url") else "") + " |",
         f"| Model | `{cfg['model']}`, {len(chunks)} request(s), {sum(timings):.0f}s |",
+        f"| Tokens | {stats['tokens']['in']:,} in, {stats['tokens']['out']:,} out"
+        + (f"; {speed_text(stats['tok_per_s'], stats['seconds']['waiting'])}" if speed_text(
+            stats['tok_per_s'], stats['seconds']['waiting']) else "") + " |",
         f"| Files | {len(blocks)} reviewed, {len(skipped)} skipped, {len(context_files)} read in full |",
         f"| Comments | {n_total} ({n_inline} inline), {n_unverified} couldn't verify |",
         f"| Guidance | {', '.join(f'`{p}`' for p in guidance_files) or 'none'} |",
