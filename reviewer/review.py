@@ -796,8 +796,12 @@ def parse_review(resp):
         fn = call.get("function") or {}
         if fn.get("name") == "submit_review":
             args = fn.get("arguments")
-            review = json.loads(args) if isinstance(args, str) else args
-            return dict(normalise(review), empty=False)
+            try:
+                review = json.loads(args) if isinstance(args, str) else args
+                return dict(normalise(review), empty=False)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                # Cut off mid-call at max_tokens, most likely: no review.
+                log("submit_review's arguments aren't valid JSON; treating it as no review")
     content = (msg.get("content") or "").strip()
     m = re.search(r"\{.*\}", content, re.S)
     if m:

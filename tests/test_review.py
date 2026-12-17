@@ -110,6 +110,11 @@ class ParseReview(unittest.TestCase):
         self.assertTrue(r["empty"])
         self.assertEqual(r["summary"], review.NO_REVIEW)
 
+    def test_a_tool_call_cut_off_mid_json_is_empty(self):
+        resp = {"choices": [{"finish_reason": "length", "message": {"content": "", "tool_calls": [
+            {"function": {"name": "submit_review", "arguments": '{"summary": "Looks fi'}}]}}]}
+        self.assertTrue(review.parse_review(resp)["empty"])
+
     def test_text_cut_off_at_max_tokens_is_empty(self):
         resp = {"choices": [{"finish_reason": "length", "message": {"content": "First, let me look at"}}]}
         self.assertTrue(review.parse_review(resp)["empty"])
