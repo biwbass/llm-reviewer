@@ -240,6 +240,7 @@ class FakeGitHub(unittest.TestCase):
         self.check_post_failures = []
         self.files_failures = []
         self.stored_reviews = []  # what POST /reviews kept, as GET /reviews lists it
+        self.fail_review_gets = False
         self.http_calls = []
 
     def fake_raw(self, path, token):
@@ -298,6 +299,8 @@ class FakeGitHub(unittest.TestCase):
                 raise review.HTTPFailure(500, "")
             return posted
         if method == "GET" and path.startswith("/repos/o/r/pulls/7/reviews?"):
+            if self.fail_review_gets:
+                raise review.HTTPFailure(503, "")
             return self.existing_reviews + self.stored_reviews
         m = re.match(r"^/repos/o/r/pulls/7/reviews/(\d+)/dismissals$", path)
         if method == "PUT" and m:
@@ -816,6 +819,15 @@ class GitHubBlips(FakeGitHub):
         self.run_main()
         self.assertEqual(len(self.posts), 1)
 
+    def test_a_failed_lookup_still_retries(self):
+        # The POST fails, then so does every GET that looks for it: post anyway.
+        self.review_post_failures = [review.HTTPFailure(500, "")]
+        self.fail_review_gets = True
+        self.model_replies = [tool_response("fine", [])]
+        self.run_main()
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.check()["conclusion"], "success")
+
     def test_a_check_stored_despite_a_500_isnt_opened_twice(self):
         self.check_post_failures = ["stored-then-500"]
         self.model_replies = [tool_response("fine", [])]
@@ -887,7 +899,8 @@ class NoReview(FakeGitHub):
             summary = f.read()
         self.assertIn("::error title=LLM review%3A Not reviewed::", err.getvalue())
         self.assertNotIn("LLM review%3A Reviewed", err.getvalue())
-        self.assertIn("| Review | COMMENTED, 1 of 1 part(s) not reviewed ", summary)
+        self.assertIn("| Review | COMMENTED, 1 of 1 part(s) not reviewed "
+                      "([link](https://github.com/o/r/pull/7#review-99)) |", summary)
 
     def test_a_not_reviewed_review_dismisses_nothing(self):
         self.existing_reviews = [{"id": 1, "state": "CHANGES_REQUESTED", "user": {"login": "llm-review-biwbass[bot]"}}]

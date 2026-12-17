@@ -351,7 +351,15 @@ def retrying(what, call, find=None):
             log(f"{what}: {e}; retrying in {wait}s")
             time.sleep(wait)
             if find is not None:
-                found = find()
+                # A failed lookup counts as "not found": GitHub is having a
+                # bad moment, and losing the write is worse than the small
+                # chance of making it twice.
+                try:
+                    found = find()
+                except (HTTPFailure, urllib.error.URLError, TimeoutError, ConnectionError,
+                        KeyError, TypeError, ValueError, AttributeError) as e:
+                    log(f"{what}: couldn't check whether it went through ({e}); sending it again")
+                    found = None
                 if found is not None:
                     log(f"{what}: it went through after all; not sending it again")
                     return found
