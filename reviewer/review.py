@@ -516,8 +516,9 @@ def thread_block(t):
 def threads_text(threads, paths, budget):
     """The threads on `paths`, within `budget` characters.
 
-    Open threads go first, so a tight budget drops resolved ones. Returns the
-    text and how many threads it holds.
+    Open threads go first, so a tight budget drops resolved ones. A thread
+    too long for what's left is skipped, not the end: shorter ones after it
+    may still fit. Returns the text and how many threads it holds.
     """
     wanted = [t for t in threads if t["path"] in paths and t["comments"]]
     wanted.sort(key=lambda t: (t["resolved"], t["path"], t["line"] or 0))
@@ -525,12 +526,13 @@ def threads_text(threads, paths, budget):
     for t in wanted:
         block = thread_block(t)
         if len(block) > left:
-            break
+            continue
         blocks.append(block)
         left -= len(block)
-    if len(blocks) < len(wanted):
-        blocks.append(f"[... {len(wanted) - len(blocks)} more thread(s) not shown]\n")
-    return "\n".join(blocks), min(len(blocks), len(wanted))
+    shown = len(blocks)
+    if shown < len(wanted):
+        blocks.append(f"[... {len(wanted) - shown} more thread(s) not shown]\n")
+    return "\n".join(blocks), shown
 
 
 # --- The diff --------------------------------------------------------------
