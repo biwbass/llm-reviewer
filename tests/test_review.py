@@ -777,6 +777,17 @@ class NoReview(FakeGitHub):
         self.assertIn("part one fine", body)
         self.assertEqual(self.check()["conclusion"], "failure")
 
+    def test_annotation_and_summary_say_not_reviewed(self):
+        self.model_replies = [empty_response(), empty_response()]
+        err = io.StringIO()
+        with tempfile.NamedTemporaryFile("r", suffix=".md") as f, contextlib.redirect_stderr(err), \
+                mock.patch.object(review, "IN_ACTIONS", True):
+            self.run_main(GITHUB_STEP_SUMMARY=f.name)
+            summary = f.read()
+        self.assertIn("::error title=LLM review%3A Not reviewed::", err.getvalue())
+        self.assertNotIn("LLM review%3A Reviewed", err.getvalue())
+        self.assertIn("| Review | COMMENTED, 1 of 1 part(s) not reviewed |", summary)
+
     def test_a_not_reviewed_review_dismisses_nothing(self):
         self.existing_reviews = [{"id": 1, "state": "CHANGES_REQUESTED", "user": {"login": "llm-review-biwbass[bot]"}}]
         self.model_replies = [empty_response(), empty_response()]

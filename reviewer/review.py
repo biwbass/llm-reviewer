@@ -1393,7 +1393,11 @@ def review_pr(cfg, pr):
     # diff replaces it: one the model returned nothing for doesn't count.
     if posted and posted.get("state") != "CHANGES_REQUESTED" and not not_reviewed:
         dismiss_stale_change_requests(cfg, posted)
-    annotate("notice", f"LLM review: {HEADLINES.get(event, 'Reviewed')}", "\n".join(review_stats(
+    outcome = HEADLINES.get(event, "Reviewed")
+    if not_reviewed:  # same wording as the review's headline
+        outcome = "Not reviewed" if not_reviewed == len(chunks) else \
+            f"{outcome}, {not_reviewed} of {len(chunks)} parts not reviewed"
+    annotate("error" if not_reviewed else "notice", f"LLM review: {outcome}", "\n".join(review_stats(
         n_total, n_inline, n_unverified, len(blocks), len(skipped), len(context_files),
         len(chunks), sum(timings), stats["tokens"]["in"], stats["tokens"]["out"], stats["retries"], posted,
         stats["tok_per_s"], stats["seconds"]["waiting"])))
@@ -1405,6 +1409,7 @@ def review_pr(cfg, pr):
         f"## LLM review of #{cfg['pr']}", "",
         "| | |", "|---|---|",
         f"| Review | {posted['state'] if posted else event}"
+        + (f", {not_reviewed} of {len(chunks)} part(s) not reviewed" if not_reviewed else "")
         + (f" ([link]({posted['html_url']}))" if posted and posted.get("html_url") else "") + " |",
         f"| Model | `{cfg['model']}`, {len(chunks)} request(s), {sum(timings):.0f}s |",
         f"| Tokens | {stats['tokens']['in']:,} in, {stats['tokens']['out']:,} out"
