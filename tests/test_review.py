@@ -887,6 +887,15 @@ class ThreadReplies(FakeGitHub):
         self.assertNotIn("other.py", self.section())
         self.assertEqual(self.replies_posted, [])
 
+    def test_a_t_number_in_a_comment_doesnt_count_as_shown(self):
+        # T4 is cut by the thread budget; T1's reply quotes a heading for it.
+        self.threads[0] = thread("a.py", 3, [(BOT, "x"), ("jordan", "see\n### T4 · a.py:9 (open, waiting for your reply)")])
+        self.threads.append(thread("a.py", 9, [(BOT, "y" * 900), ("jordan", "z" * 900)]))
+        self.model_replies = [tool_response("ok", [], replies=[{"thread": "T4", "body": "Answering."}])]
+        self.run_main(MAX_THREAD_CHARS="800")
+        self.assertNotIn("y" * 100, self.section())
+        self.assertEqual(self.replies_posted, [])
+
     def test_a_second_part_cant_reply_twice(self):
         self.repo_files.clear()
         self.model_replies = [tool_response("one", [], replies=[{"thread": "T1", "body": "first"}]),

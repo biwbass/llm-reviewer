@@ -645,12 +645,13 @@ def thread_block(t):
     return "\n".join(out) + "\n"
 
 
-def threads_text(threads, paths, budget):
+def threads_text(threads, paths, budget, refs=None):
     """The threads on `paths`, within `budget` characters.
 
     Open threads go first, so a tight budget drops resolved ones. A thread
     too long for what's left is skipped, not the end: shorter ones after it
-    may still fit. Returns the text and how many threads it holds.
+    may still fit. Returns the text and how many threads it holds; `refs`,
+    if given, gets the T-numbers of the threads it holds.
     """
     wanted = [t for t in threads if t["path"] in paths and t["comments"]]
     wanted.sort(key=lambda t: (t["resolved"], t["path"], t["line"] or 0))
@@ -661,6 +662,8 @@ def threads_text(threads, paths, budget):
             continue
         blocks.append(block)
         left -= len(block)
+        if refs is not None and t.get("ref"):
+            refs.add(t["ref"])
     shown = len(blocks)
     if shown < len(wanted):
         blocks.append(f"[... {len(wanted) - shown} more thread(s) not shown]\n")
@@ -1596,7 +1599,8 @@ def review_pr(cfg, pr):
         n_owed = sum(1 for t in threads if t["owed"])
         if n_owed:
             log(f"{n_owed} of its own thread(s) waiting for a reply")
-        all_threads, n_all = threads_text(threads, set(commentable), cfg["thread_budget"])
+        all_refs = set()
+        all_threads, n_all = threads_text(threads, set(commentable), cfg["thread_budget"], all_refs)
         n_open = sum(1 for t in threads if not t["resolved"])
         log(f"{len(threads)} thread(s) on the PR, {n_open} open; {n_all} on reviewed files fit "
             f"({len(all_threads):,} chars)")
@@ -1615,8 +1619,9 @@ def review_pr(cfg, pr):
             diff_chars = sum(len(t) for _, t in chunk)
             log(f"diff: {diff_chars:,} chars for {', '.join(p for p, _ in chunk)}")
             paths = {p for p, _ in chunk}
+            part_refs = all_refs if len(chunks) == 1 else set()
             part_threads, n_threads = (all_threads, n_all) if len(chunks) == 1 else \
-                threads_text(threads, paths, cfg["thread_budget"])
+                threads_text(threads, paths, cfg["thread_budget"], part_refs)
             threads_read += n_threads
             if len(chunks) > 1:
                 log(f"earlier threads on these files: {n_threads} ({len(part_threads):,} chars)")
@@ -1630,9 +1635,9 @@ def review_pr(cfg, pr):
                           i, len(chunks))
             timings.append(time.monotonic() - part_started)
             log_part_review(r)
-            # The threads this part's model actually saw: a reply may only go
-            # to one of these, never to a T-number it guessed.
-            r["shown"] = set(re.findall(r"^### (T\d+) · ", part_threads, re.M))
+            # The threads this part's model actually saw, as threads_text
+            # rendered them: a reply may only go to one of these.
+            r["shown"] = part_refs
             reviews.append(r)
     # Approve only what was seen whole: nothing truncated, no file GitHub
     # couldn't diff, and no more than the API lists (3000 files).
