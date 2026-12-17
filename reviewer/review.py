@@ -662,13 +662,40 @@ def build_prompt(pr, guidance, context, chunk, index, total, skipped=(), threads
     return "\n".join(sections)
 
 
+# Sent with a second request when the first gave no review: usually the
+# model spent its whole output budget thinking and never called the tool.
+EMPTY_NUDGE = ("Your last answer to this ran out of room before it called submit_review, so it was lost. "
+               "Keep your reasoning short this time and call submit_review with your review.")
+NO_REVIEW = "(the model returned no review)"
+
+
 def ask_model(cfg, user, index, total):
+    """One part's review. An empty reply is asked again once, with a nudge;
+    if that is empty too, the review comes back with `empty` set."""
+    review = ask_once(cfg, [{"role": "user", "content": user}], index, total)
+    if not review["empty"]:
+        return review
+    log(f"part {index}/{total}: the model returned no review; asking once more")
+    again = ask_once(cfg, [{"role": "user", "content": user},
+                           {"role": "user", "content": EMPTY_NUDGE}], index, total, log_prompt=False)
+    # Both requests' tokens and time count: the first one cost them too.
+    for key in ("usage", "timings"):
+        merged = dict(again[key])
+        for k, v in review[key].items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and isinstance(merged.get(k, 0), (int, float)):
+                merged[k] = merged.get(k, 0) + v
+        again[key] = merged
+    again["attempts"] += review["attempts"]
+    if again["empty"]:
+        annotate("error", "LLM review: no review",
+                 f"Part {index}/{total}: the model returned no review twice, so that part wasn't reviewed.")
+    return again
+
+
+def ask_once(cfg, messages, index, total, log_prompt=True):
     body = {
         "model": cfg["model"],
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user},
-        ],
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + messages,
         "tools": [REVIEW_TOOL],
         "tool_choice": "required",
         "temperature": 0.2,
@@ -676,11 +703,11 @@ def ask_model(cfg, user, index, total):
     }
     headers = {"Authorization": f"Bearer {cfg['key']}", "User-Agent": "llm-reviewer"}
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
-    size = len(SYSTEM_PROMPT) + len(user)
+    size = len(SYSTEM_PROMPT) + sum(len(m["content"]) for m in messages)
     log(f"prompt: {size:,} chars (~{approx_tokens(size):,} tokens), system prompt included")
-    if debug_on():
+    if log_prompt and debug_on():
         with group(f"Prompt, part {index}/{total} (debug)"):
-            log_untrusted(user)
+            log_untrusted(messages[0]["content"])
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         started = time.monotonic()
         log(f"asking {cfg['model']} (attempt {attempt}/{RETRY_ATTEMPTS}, timeout {cfg['timeout']:.0f}s); "
@@ -759,24 +786,32 @@ def parse_review(resp):
     """Pull {summary, unverified, comments, verdict} out of a chat completion.
 
     Prefers the submit_review tool call. Falls back to JSON in the message
-    text, then to the text itself as the summary.
+    text, then to the text itself as the summary. `empty` is set when there
+    is no review at all: no tool call, no JSON, and either no text or text
+    cut off at max_tokens.
     """
-    msg = resp["choices"][0]["message"]
+    choice = resp["choices"][0]
+    msg = choice["message"]
     for call in msg.get("tool_calls") or []:
         fn = call.get("function") or {}
         if fn.get("name") == "submit_review":
             args = fn.get("arguments")
-            review = json.loads(args) if isinstance(args, str) else args
-            return normalise(review)
+            try:
+                review = json.loads(args) if isinstance(args, str) else args
+                return dict(normalise(review), empty=False)
+            except (json.JSONDecodeError, TypeError, ValueError):
+                # Cut off mid-call at max_tokens, most likely: no review.
+                log("submit_review's arguments aren't valid JSON; treating it as no review")
     content = (msg.get("content") or "").strip()
     m = re.search(r"\{.*\}", content, re.S)
     if m:
         try:
-            return normalise(json.loads(m.group(0)))
+            return dict(normalise(json.loads(m.group(0))), empty=False)
         except (json.JSONDecodeError, TypeError, ValueError):
             pass
-    return {"summary": content or "(the model returned no review)", "unverified": [], "comments": [],
-            "verdict": "comment"}
+    if not content or choice.get("finish_reason") == "length":
+        return {"summary": NO_REVIEW, "unverified": [], "comments": [], "verdict": "comment", "empty": True}
+    return {"summary": content, "unverified": [], "comments": [], "verdict": "comment", "empty": False}
 
 
 def normalise(review):
@@ -863,9 +898,17 @@ def not_inline_section(comments):
 HEADLINES = {"APPROVE": "Approved", "REQUEST_CHANGES": "Changes requested", "COMMENT": "Reviewed"}
 
 
-def headline(cfg, event, n_comments, n_unverified):
-    """The review's first line: the verdict, if verdicts are on, and counts."""
+def headline(cfg, event, n_comments, n_unverified, not_reviewed=0, parts=1):
+    """The review's first line: the verdict, if verdicts are on, and counts.
+
+    A part the model returned nothing for is named first, and "nothing to
+    raise" is never said of a review with such a part.
+    """
+    if not_reviewed and not_reviewed == parts:
+        return "**Not reviewed**: the model returned no review"
     counts = []
+    if not_reviewed:
+        counts.append(f"{not_reviewed} of {parts} parts not reviewed")
     if n_comments:
         counts.append(f"{n_comments} comment{'s' if n_comments != 1 else ''}")
     if n_unverified:
@@ -873,6 +916,8 @@ def headline(cfg, event, n_comments, n_unverified):
     if not counts:
         counts.append("nothing to raise")
     text = " · ".join(counts)
+    if not_reviewed and not (cfg["allow_verdicts"] and event != "COMMENT"):
+        return f"**{text[0].upper() + text[1:]}**"
     if cfg["allow_verdicts"]:
         return f"**{HEADLINES.get(event, 'Reviewed')}** · {text}"
     return f"**{text[0].upper() + text[1:]}**"
@@ -906,9 +951,16 @@ def build_review(cfg, reviews, commentable, reviewed, skipped, parts, guidance_f
             if u not in unverified:
                 unverified.append(u)
 
-    event = review_event(cfg, reviews, len(placed) + len(unplaced), complete)
-    summaries = [r["summary"] for r in reviews if r["summary"]]
-    body = ["## LLM review", "", headline(cfg, event, len(placed) + len(unplaced), len(unverified)), ""]
+    not_reviewed = sum(1 for r in reviews if r.get("empty"))
+    event = review_event(cfg, reviews, len(placed) + len(unplaced), complete and not not_reviewed)
+    summaries = [r["summary"] for r in reviews if r["summary"] and not r.get("empty")]
+    if not_reviewed:
+        summaries.append(f"The model returned no review for {not_reviewed} of {parts} part(s), even when asked "
+                         "again, so " + ("this PR wasn't reviewed" if not_reviewed == parts
+                                         else "those parts' files weren't reviewed")
+                         + ". Re-run the job to try again.")
+    body = ["## LLM review", "",
+            headline(cfg, event, len(placed) + len(unplaced), len(unverified), not_reviewed, parts), ""]
     body.append("\n\n".join(summaries) if summaries else "(no summary)")
     if kept:
         body += ["", "### Comments", ""]
@@ -1032,6 +1084,7 @@ def run_stats(cfg, head_sha, reviews, part_seconds, *, event, complete, reviewed
         "model": cfg["model"],
         "served_by": next((r["served_by"] for r in reviews if r.get("served_by")), None),
         "parts": len(reviews),
+        "not_reviewed": sum(1 for r in reviews if r.get("empty")),  # parts the model returned nothing for
         "complete": complete,
         "verdict": event,          # what the review decided
         "posted_as": event,        # what GitHub accepted; set again by post_review
@@ -1162,15 +1215,20 @@ def speed_text(tok_per_s, waiting):
     return ", ".join(parts)
 
 
-def check_result(event, posted):
+def check_result(event, posted, not_reviewed=0, parts=1):
     """The check's conclusion and title for a review that was posted.
 
-    Fails only on a change request: the verdict the review reached, even if
-    GitHub refused to post it as one.
+    Fails on a change request (the verdict the review reached, even if
+    GitHub refused to post it as one) and on any part the model returned no
+    review for: not reviewed is not passed.
     """
     link = f" See {posted['html_url']}." if posted and posted.get("html_url") else ""
     if event == "REQUEST_CHANGES":
         return "failure", "Changes requested", "The LLM review requested changes." + link
+    if not_reviewed:
+        return "failure", "Not reviewed", (
+            f"The model returned no review for {not_reviewed} of {parts} part(s), even when asked again. "
+            "Re-run the job to try again." + link)
     titles = {"APPROVE": "Approved", "COMMENT": "Reviewed"}
     return "success", titles.get(event, "Reviewed"), "The LLM review found nothing that blocks a merge." + link
 
@@ -1312,8 +1370,10 @@ def review_pr(cfg, pr):
             reviews.append(r)
     # Approve only what was seen whole: nothing truncated, no file GitHub
     # couldn't diff, and no more than the API lists (3000 files).
+    not_reviewed = sum(1 for r in reviews if r.get("empty"))
     complete = (
-        not any(t.endswith(TRUNCATED_NOTE) for chunk in chunks for _, t in chunk)
+        not not_reviewed
+        and not any(t.endswith(TRUNCATED_NOTE) for chunk in chunks for _, t in chunk)
         and not any(why.startswith("binary or too large") for _, why in skipped)
         and len(files) < 3000
     )
@@ -1333,19 +1393,27 @@ def review_pr(cfg, pr):
     log("stats: " + json.dumps(stats, sort_keys=True))
     log(f"posted a {posted['state'] if posted else event} review with {n_inline} inline comment(s)"
         + (f": {posted['html_url']}" if posted and posted.get("html_url") else ""))
-    if posted and posted.get("state") != "CHANGES_REQUESTED":
+    # An earlier change request stands until a review that actually read the
+    # diff replaces it: one the model returned nothing for doesn't count.
+    if posted and posted.get("state") != "CHANGES_REQUESTED" and not not_reviewed:
         dismiss_stale_change_requests(cfg, posted)
-    annotate("notice", f"LLM review: {HEADLINES.get(event, 'Reviewed')}", "\n".join(review_stats(
+    outcome = HEADLINES.get(event, "Reviewed")
+    if not_reviewed:  # same wording as the review's headline
+        outcome = "Not reviewed" if not_reviewed == len(chunks) else \
+            f"{outcome}, {not_reviewed} of {len(chunks)} parts not reviewed"
+    annotate("error" if not_reviewed else "notice", f"LLM review: {outcome}", "\n".join(review_stats(
         n_total, n_inline, n_unverified, len(blocks), len(skipped), len(context_files),
         len(chunks), sum(timings), stats["tokens"]["in"], stats["tokens"]["out"], stats["retries"], posted,
         stats["tok_per_s"], stats["seconds"]["waiting"])))
     if not complete:
         annotate("warning", "LLM review incomplete",
-                 "Part of the diff wasn't reviewed (truncated, too large to diff, or over 3000 files).")
+                 "Part of the diff wasn't reviewed (the model returned no review, a file was truncated "
+                 "or too large to diff, or the PR has over 3000 files).")
     step_summary([
         f"## LLM review of #{cfg['pr']}", "",
         "| | |", "|---|---|",
         f"| Review | {posted['state'] if posted else event}"
+        + (f", {not_reviewed} of {len(chunks)} part(s) not reviewed" if not_reviewed else "")
         + (f" ([link]({posted['html_url']}))" if posted and posted.get("html_url") else "") + " |",
         f"| Model | `{cfg['model']}`, {len(chunks)} request(s), {sum(timings):.0f}s |",
         f"| Tokens | {stats['tokens']['in']:,} in, {stats['tokens']['out']:,} out"
@@ -1357,7 +1425,7 @@ def review_pr(cfg, pr):
         f"| Earlier threads | {threads_read} read |",
         "", "<details><summary>The review</summary>", "", body, "", "</details>", "",
     ])
-    return check_result(event, posted)
+    return check_result(event, posted, not_reviewed, len(chunks))
 
 
 if __name__ == "__main__":
