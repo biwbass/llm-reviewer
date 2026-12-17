@@ -217,7 +217,7 @@ A change request only happens with `verdicts: true`, so a repo that gates on
 the check should turn verdicts on too.
 
 **GitHub's own errors.** A 5xx or a dropped connection on a GitHub call is
-retried up to 3 times, 5 and 10 seconds apart, so a blip doesn't throw away
+tried up to 3 times (2 retries, 5 and 10 seconds apart), so a blip doesn't throw away
 the model's work. Reads and updates are simply sent again. Posting the
 review and opening the check first look for what the failed request may
 have created: each review carries a hidden `<!-- llm-review-post ... -->`
