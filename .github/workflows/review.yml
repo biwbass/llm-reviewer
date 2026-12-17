@@ -29,6 +29,13 @@ on:
           COMMENT.
         type: boolean
         default: false
+      resolve-threads:
+        description: >-
+          Let the reviewer resolve its own threads when the point is settled
+          (the diff fixes it, or a reply's reason holds). It replies in them
+          either way.
+        type: boolean
+        default: false
 
 jobs:
   review:
@@ -126,6 +133,7 @@ jobs:
           LLM_MODEL: ${{ inputs.model }}
           MAX_PROMPT_CHARS: ${{ inputs.max-prompt-chars }}
           ALLOW_VERDICTS: ${{ inputs.verdicts }}
+          RESOLVE_THREADS: ${{ inputs.resolve-threads }}
           # LLM_ROUTER_KEY comes from the runner pod's environment.
         run: |
           if [ -z "${LLM_ROUTER_KEY:-}" ]; then

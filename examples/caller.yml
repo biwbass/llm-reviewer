@@ -13,6 +13,9 @@ jobs:
       # Lets the review approve or request changes, not just comment. Remove
       # for comment-only reviews.
       verdicts: true
+      # Lets it resolve its own threads once the point is settled. Remove to
+      # keep them open for a person to resolve.
+      resolve-threads: true
     permissions:
       contents: read
       pull-requests: write
