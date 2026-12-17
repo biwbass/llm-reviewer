@@ -132,9 +132,9 @@ one of them starts with verdicts on. Remove the line for comment-only
 reviews. In a caller:
 
 ```yaml
-    uses: biwbass/llm-reviewer/.github/workflows/review.yml@fec73cc34bcb6a9903f754d26b6edbe5bb23312b # v1.1.0
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@e97c8a7eff7bd4636f423812cdfd746f97fa35b2 # v1.2.0
     with:
-      reviewer-ref: fec73cc34bcb6a9903f754d26b6edbe5bb23312b # v1.1.0
+      reviewer-ref: e97c8a7eff7bd4636f423812cdfd746f97fa35b2 # v1.2.0
       verdicts: true
 ```
 
