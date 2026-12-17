@@ -190,7 +190,8 @@ holds it to these rules:
 GitHub counts a reviewer's latest approval or change request, and a later
 comment doesn't replace it. So when a new review isn't a change request,
 the reviewer dismisses its own earlier change requests on the PR, and never
-anyone else's. If GitHub refuses a verdict, for example "Allow GitHub
+anyone else's. A review the model returned nothing for dismisses none, and
+neither does one posted as the shared `github-actions[bot]`. If GitHub refuses a verdict, for example "Allow GitHub
 Actions to approve pull requests" is off and the review fell back to
 `github-actions[bot]`, the review is posted as a `COMMENT` with a note.
 

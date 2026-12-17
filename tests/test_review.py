@@ -777,6 +777,13 @@ class NoReview(FakeGitHub):
         self.assertIn("part one fine", body)
         self.assertEqual(self.check()["conclusion"], "failure")
 
+    def test_a_not_reviewed_review_dismisses_nothing(self):
+        self.existing_reviews = [{"id": 1, "state": "CHANGES_REQUESTED", "user": {"login": "llm-review-biwbass[bot]"}}]
+        self.model_replies = [empty_response(), empty_response()]
+        self.run_main(ALLOW_VERDICTS="true")
+        self.assertEqual(len(self.posts), 1)
+        self.assertEqual(self.dismissed, [])
+
     def test_a_change_request_keeps_its_verdict_in_the_headline(self):
         self.repo_files.clear()
         self.model_replies = [tool_response("bug", [{"path": "a.py", "line": 3, "body": "broken"}],

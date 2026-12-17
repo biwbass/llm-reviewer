@@ -1389,7 +1389,9 @@ def review_pr(cfg, pr):
     log("stats: " + json.dumps(stats, sort_keys=True))
     log(f"posted a {posted['state'] if posted else event} review with {n_inline} inline comment(s)"
         + (f": {posted['html_url']}" if posted and posted.get("html_url") else ""))
-    if posted and posted.get("state") != "CHANGES_REQUESTED":
+    # An earlier change request stands until a review that actually read the
+    # diff replaces it: one the model returned nothing for doesn't count.
+    if posted and posted.get("state") != "CHANGES_REQUESTED" and not not_reviewed:
         dismiss_stale_change_requests(cfg, posted)
     annotate("notice", f"LLM review: {HEADLINES.get(event, 'Reviewed')}", "\n".join(review_stats(
         n_total, n_inline, n_unverified, len(blocks), len(skipped), len(context_files),
