@@ -145,7 +145,8 @@ reading Actions logs (biwbass/llm-reviewer#20):
 | `head` | the commit reviewed |
 | `model`, `served_by` | the router model asked for, and the model that answered |
 | `parts` | requests the review took |
-| `complete` | whether the whole diff was seen |
+| `not_reviewed` | parts the model returned no review for, even when asked again |
+| `complete` | whether the whole diff was seen (false when `not_reviewed` > 0) |
 | `verdict`, `posted_as` | the event the review decided, and the one GitHub accepted (a refused verdict is posted as `COMMENT`) |
 | `files` | `reviewed`, `skipped`, `in_full` |
 | `threads_read` | earlier review threads sent to the model |
@@ -154,7 +155,7 @@ reading Actions logs (biwbass/llm-reviewer#20):
 | `tokens` | `in`, `out`, from the API's `usage` |
 | `tok_per_s` | `generating` and `reading`, from llama-server's `timings`, summed over all parts. `null` if the server sent none |
 | `seconds` | `total` for the run, `model` for the requests, and `waiting`: request time outside llama-server's own work (GPU wake, queueing, network). `null` without timings |
-| `retries` | model requests retried |
+| `retries` | model requests retried, including a second ask after an empty reply |
 
 The same figures go to the run's annotation and job summary, and the log has
 the JSON as a `stats:` line. A new key may be added without bumping `v`.
@@ -208,10 +209,19 @@ Each run posts an **`LLM review`** check on the PR's head commit, from the
 | `APPROVE` or `COMMENT` | success |
 | `REQUEST_CHANGES` (even if GitHub refused to post it as one) | failure |
 | The review couldn't be done (model unreachable, an API error) | failure, "Not reviewed" |
+| The model returned no review for a part, even when asked again | failure, "Not reviewed" |
 | Every changed file was skipped | success, "Nothing to review" |
 
 A change request only happens with `verdicts: true`, so a repo that gates on
 the check should turn verdicts on too.
+
+**No review from the model.** Sometimes the model spends its whole output
+budget (16,384 tokens) thinking and never calls `submit_review`: no tool
+call, and no text or only text cut off at the limit. That part is asked
+again once, with a note to keep its reasoning short. If the second answer is
+empty too, the review is still posted, but it says "Not reviewed" (or "N of
+M parts not reviewed") instead of "nothing to raise", it can't approve, and
+the check fails. Re-run the job to try again.
 
 To make it a gate, require the check in the repo's ruleset, pinned to the
 App so nothing else can post a passing check under the same name:
