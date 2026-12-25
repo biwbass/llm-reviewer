@@ -55,6 +55,16 @@ than `github-actions[bot]`. Each run mints an installation token with
 `actions/create-github-app-token`, scoped to the PR's repo only, with
 `contents: read` and `pull-requests: write`, and revoked when the job ends.
 
+With `contents: read`, GitHub refuses to let the App resolve a review thread.
+Its docs don't name the permission needed; by community reports it is
+`contents: write`. When a
+review leaves settled threads to resolve, a later step mints a second token
+with that permission, and only `reviewer/resolve.py` gets it. The review
+itself, which reads untrusted text, never holds a token that can write code.
+The App must have "Contents: Read and write", accepted on the installation.
+Without it the token step shows an error, the threads stay open, and the
+review and its check are unaffected.
+
 The App's Client ID and private key are in the runner pods' environment
 (`REVIEW_APP_CLIENT_ID`, `REVIEW_APP_PRIVATE_KEY`), from OpenBao at
 `secret/llm-reviewer/review-app`. If they're missing, the run logs a warning
@@ -128,7 +138,8 @@ a reply that fails is logged without failing the check.
 
 With the workflow input `resolve-threads: true`, it also resolves its own
 thread when the point is settled, and may close an unanswered thread of its
-own that the push fixed, with a one-line reply saying how. Off by default:
+own that the push fixed, with a one-line reply saying how. The resolving is
+done by a separate step with its own token (see "Who posts the review"). Off by default:
 a resolved thread folds away on GitHub, so turn it on once the replies have
 earned it.
 
@@ -261,8 +272,10 @@ App so nothing else can post a passing check under the same name:
 ```
 
 Drafts and fork PRs get no review, so no check: they stay blocked until an
-admin overrides. The App's approvals themselves don't count toward
-"required approving reviews", because it has no write access to code.
+admin overrides. The App's approvals didn't count toward "required approving
+reviews" when tested, while it had no write access to code. With "Contents:
+Read and write" on the App they might, so don't rely on an approval count
+to mean a person approved.
 
 ## Releases and pinning
 
@@ -299,7 +312,7 @@ action inside `review.yml` is pinned the same way.
 | `MAX_COMMENTS` | `25` | inline comments per review |
 | `MAX_THREAD_CHARS` | `20000` | earlier review threads per request; `0` sends none |
 | `ALLOW_VERDICTS` | unset | `true` lets the review approve or request changes; workflow input `verdicts` |
-| `RESOLVE_THREADS` | unset | `true` lets it resolve its own threads when the point is settled; workflow input `resolve-threads` |
+| `RESOLVE_THREADS` | unset | `true` lets it pick its own settled threads for `resolve.py` to resolve; workflow input `resolve-threads`. A run by hand replies but doesn't resolve |
 | `MAX_REPLIES` | `10` | thread replies per run |
 | `DRY_RUN` | unset | print the review instead of posting it |
 

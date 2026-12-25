@@ -112,7 +112,8 @@ jobs:
 
       # An installation token for this repo only, with only what a review
       # needs: read the code, post the review, and post the "LLM review"
-      # check. Revoked when the job ends.
+      # check. It can't write code: the review reads untrusted text. Revoked
+      # when the job ends.
       - name: Get a token for the review App
         id: token
         if: steps.app.outputs.present == 'true'
@@ -127,6 +128,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Review
+        id: review
         env:
           GITHUB_TOKEN: ${{ steps.token.outputs.token || github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -141,3 +143,28 @@ jobs:
             exit 1
           fi
           python3 .llm-reviewer/reviewer/review.py
+
+      # GitHub refuses to let the App resolve a review thread with contents: read.
+      # So that gets a write token of its own, minted after the review, only when
+      # there is a settled thread, and used only by resolve.py. Neither step
+      # may fail the job: the review is already posted.
+      - name: Get a token to resolve settled threads
+        id: resolve-token
+        if: steps.review.outputs.resolve != '' && steps.app.outputs.present == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ steps.app.outputs.client-id }}
+          private-key: ${{ steps.app.outputs.private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Resolve settled threads
+        if: steps.resolve-token.outputs.token != ''
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ steps.resolve-token.outputs.token }}
+          RESOLVE_THREADS: ${{ steps.review.outputs.resolve }}
+        run: python3 .llm-reviewer/reviewer/resolve.py
