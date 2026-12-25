@@ -10,6 +10,7 @@ import urllib.parse
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "reviewer"))
+import resolve  # noqa: E402
 import review  # noqa: E402
 
 PATCH = """@@ -1,4 +1,5 @@
@@ -245,7 +246,6 @@ class FakeGitHub(unittest.TestCase):
         self.fail_review_gets = False
         self.fail_check_gets = 0      # how many check-run lookups fail
         self.replies_posted = []      # addPullRequestReviewThreadReply variables
-        self.resolved_threads = []
         self.reply_failures = []
         self.thread_tail = {}         # thread id -> its comments, for the duplicate lookup
         self.http_calls = []
@@ -279,9 +279,7 @@ class FakeGitHub(unittest.TestCase):
                 if fail == "stored-then-500":
                     raise review.HTTPFailure(500, "")
                 return {"data": {"addPullRequestReviewThreadReply": {"comment": {"id": "rc", "url": "u"}}}}
-            if "resolveReviewThread" in q:
-                self.resolved_threads.append(v["thread"])
-                return {"data": {"resolveReviewThread": {"thread": {"id": v["thread"], "isResolved": True}}}}
+            self.assertNotIn("resolveReviewThread", q)  # resolve.py's job, with its own token
             if "node(id:" in q:
                 return {"data": {"node": {"comments": {"nodes": self.thread_tail.get(v["thread"], [])}}}}
             self.graphql_calls.append(body)
@@ -356,8 +354,10 @@ class FakeGitHub(unittest.TestCase):
     def run_main(self, **env):
         with mock.patch.object(review, "http_json", side_effect=self.fake_http), \
              mock.patch.object(review, "github_raw", side_effect=self.fake_raw), \
-             mock.patch.dict(os.environ, env):
+             tempfile.NamedTemporaryFile("r", suffix=".out") as out, \
+             mock.patch.dict(os.environ, {"GITHUB_OUTPUT": out.name, **env}):
             review.main()
+            self.output = out.read()
 
     def prompt(self, n=0):
         return self.model_calls[n]["messages"][1]["content"]
@@ -809,14 +809,14 @@ class ThreadReplies(FakeGitHub):
         r = self.replies_posted[0]
         self.assertEqual(r["thread"], "PRRT_a.py_3")
         self.assertTrue(r["body"].startswith("The reason holds: nothing else imports it yet.\n\n<!-- llm-review-reply "))
-        self.assertEqual(self.resolved_threads, [])  # resolve is off by default
+        self.assertEqual(self.output, "")  # resolve is off by default
         self.assertEqual(stats_of(self.posts[0]["body"])["replies"], {"planned": 1, "resolve": 0})
 
     def test_resolve_when_turned_on(self):
         self.model_replies = [tool_response("ok", [], replies=[
             {"thread": "T1", "body": "Settled.", "resolve": True}])]
         self.run_main(RESOLVE_THREADS="true")
-        self.assertEqual(self.resolved_threads, ["PRRT_a.py_3"])
+        self.assertEqual(self.output, "resolve=PRRT_a.py_3\n")
         self.assertEqual(stats_of(self.posts[0]["body"])["replies"], {"planned": 1, "resolve": 1})
 
     def test_no_reply_where_none_is_owed(self):
@@ -834,7 +834,7 @@ class ThreadReplies(FakeGitHub):
         self.run_main(RESOLVE_THREADS="true")
         self.assertIn("T2 · a.py:2 (open, yours: you may close it if this diff fixes it)", self.section())
         self.assertEqual([r["thread"] for r in self.replies_posted], ["PRRT_a.py_2"])
-        self.assertEqual(self.resolved_threads, ["PRRT_a.py_2"])
+        self.assertEqual(self.output, "resolve=PRRT_a.py_2\n")
 
     def test_closing_needs_resolve(self):
         # A note on an unanswered thread without closing it is just noise.
@@ -871,6 +871,21 @@ class ThreadReplies(FakeGitHub):
         self.run_main()
         self.assertEqual(len(self.posts), 1)
         self.assertEqual(self.checks[500]["conclusion"], "success")
+
+    def test_a_thread_whose_reply_failed_isnt_resolved(self):
+        self.reply_failures = [review.HTTPFailure(403, "Resource not accessible by integration")]
+        self.model_replies = [tool_response("ok", [], replies=[
+            {"thread": "T1", "body": "Settled.", "resolve": True},
+            {"thread": "T2", "body": "Fixed.", "resolve": True}])]
+        self.run_main(RESOLVE_THREADS="true")
+        self.assertEqual(self.output, "resolve=PRRT_a.py_2\n")
+
+    def test_several_settled_threads_go_out_on_one_line(self):
+        self.model_replies = [tool_response("ok", [], replies=[
+            {"thread": "T1", "body": "Settled.", "resolve": True},
+            {"thread": "T2", "body": "Fixed.", "resolve": True}])]
+        self.run_main(RESOLVE_THREADS="true")
+        self.assertEqual(self.output, "resolve=PRRT_a.py_3 PRRT_a.py_2\n")
 
     def test_the_shared_actions_token_never_replies(self):
         self.viewer = "github-actions[bot]"
@@ -1176,6 +1191,34 @@ class Stats(FakeGitHub):
             summary = f.read()
         self.assertIn("66.0 tok/s generating, 900 reading", err.getvalue())
         self.assertIn("| Tokens | 900 in, 66 out; 66.0 tok/s generating, 900 reading, 0s waiting |", summary)
+
+
+class ResolveThreads(unittest.TestCase):
+    """resolve.py, the step that holds the write token."""
+
+    def run_resolve(self, threads, http):
+        err = io.StringIO()
+        with mock.patch.object(review, "http_json", side_effect=http) as calls, \
+             mock.patch.dict(os.environ, {"GITHUB_TOKEN": "w", "RESOLVE_THREADS": threads}), \
+             contextlib.redirect_stderr(err):
+            resolve.main()
+        return calls, err.getvalue()
+
+    def test_resolves_each_with_its_own_token(self):
+        calls, log = self.run_resolve("A B", lambda *a, **k: {"data": {}})
+        self.assertEqual([c.args[3]["variables"]["thread"] for c in calls.call_args_list], ["A", "B"])
+        self.assertTrue(all(c.args[2]["Authorization"] == "Bearer w" for c in calls.call_args_list))
+        self.assertIn("2 of 2 settled thread(s) resolved", log)
+
+    def test_a_refusal_is_a_warning_and_the_rest_go_on(self):
+        replies = [{"errors": [{"message": "Resource not accessible by integration"}]}, {"data": {}}]
+        _, log = self.run_resolve("A B", lambda *a, **k: replies.pop(0))
+        self.assertIn("Couldn't resolve A: GraphQL: Resource not accessible by integration", log)
+        self.assertIn("1 of 2 settled thread(s) resolved", log)
+
+    def test_nothing_to_do(self):
+        calls, _ = self.run_resolve("", None)
+        calls.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -22,8 +22,10 @@ the environment:
                       request, default 20000; 0 turns them off
   ALLOW_VERDICTS      if "true", the review may APPROVE or REQUEST_CHANGES;
                       otherwise it is always a COMMENT
-  RESOLVE_THREADS     if "true", it may resolve its own threads when the
-                      point is settled
+  RESOLVE_THREADS     if "true", it may pick its own settled threads to be
+                      resolved. Their ids go to the step output `resolve`
+                      (GITHUB_OUTPUT), and resolve.py resolves them with a
+                      token of its own
   MAX_REPLIES         replies in its own earlier threads per run, default 10
   DRY_RUN             if set, print the review instead of posting it
 
@@ -1061,12 +1063,6 @@ mutation($thread: ID!, $body: String!) {
 }
 """
 
-RESOLVE_MUTATION = """
-mutation($thread: ID!) {
-  resolveReviewThread(input: {threadId: $thread}) { thread { id isResolved } }
-}
-"""
-
 THREAD_TAIL_QUERY = """
 query($thread: ID!) {
   node(id: $thread) { ... on PullRequestReviewThread { comments(last: 10) { nodes { id url body } } } }
@@ -1110,12 +1106,13 @@ def post_replies(cfg, plan):
     """Post the planned replies after the review. Each carries a hidden
     marker, so a retry after a 5xx can see one that went through (#28).
     Failures are logged, not fatal: the review is already posted.
-    Returns (replies posted, threads resolved)."""
+    Returns (replies posted, ids of the threads to resolve). A thread whose
+    reply failed isn't resolved: it would close without saying why."""
     if cfg["dry_run"]:
         for p in plan:
             print(json.dumps({"reply_to": p["thread"]["ref"], "body": p["body"], "resolve": p["resolve"]}))
-        return 0, 0
-    replied = resolved = 0
+        return 0, []
+    replied, settled = 0, []
     for p in plan:
         tid, where = p["thread"]["id"], f"{p['thread']['ref']} ({p['thread']['path']})"
         marker = f"<!-- llm-review-reply {uuid.uuid4().hex} -->"
@@ -1129,14 +1126,22 @@ def post_replies(cfg, plan):
             replied += 1
             log(f"replied in {where}")
             if p["resolve"]:
-                graphql(cfg, RESOLVE_MUTATION, {"thread": tid}, idempotent=True)
-                resolved += 1
-                log(f"resolved {where}")
+                settled.append(tid)
+                log(f"{where} is settled, to be resolved")
         except (HTTPFailure, ValueError, KeyError, TypeError, AttributeError,
                 urllib.error.URLError, TimeoutError, ConnectionError) as e:
             log(f"couldn't reply in {where}: {type(e).__name__}: {e}")
             annotate("warning", "LLM review reply failed", f"Couldn't reply in {where}: {e}")
-    return replied, resolved
+    return replied, settled
+
+
+def hand_over(settled):
+    """Pass the settled threads to the step that resolves them (resolve.py)."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not settled or not path:
+        return
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(f"resolve={' '.join(settled)}\n")
 
 
 def build_review(cfg, reviews, commentable, reviewed, skipped, parts, guidance_files=(), context_files=(),
@@ -1668,8 +1673,9 @@ def review_pr(cfg, pr):
     posted, n_inline = post_review(cfg, head_sha, body, comments, event, stats)
     if plan and (posted or cfg["dry_run"]):
         with group(f"Replies ({len(plan)})"):
-            replied, resolved = post_replies(cfg, plan)
-            log(f"{replied} repl(ies) posted, {resolved} thread(s) resolved")
+            replied, settled = post_replies(cfg, plan)
+            hand_over(settled)
+            log(f"{replied} repl(ies) posted, {len(settled)} thread(s) to resolve")
     log("stats: " + json.dumps(stats, sort_keys=True))
     log(f"posted a {posted['state'] if posted else event} review with {n_inline} inline comment(s)"
         + (f": {posted['html_url']}" if posted and posted.get("html_url") else ""))
