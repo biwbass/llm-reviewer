@@ -300,7 +300,9 @@ A caller's job also needs the `id-token: write` permission, from v2.0.0 on.
 
 To release: add the commit to `reviewer_commits` in homelab-infra
 `openbao/variables.tf` and apply it, merge to `main` with a merge commit, then
-create a release `vX.Y.Z` on it (`gh release create vX.Y.Z --target <sha>`).
+create a release `vX.Y.Z` on the approved commit, not on the merge commit
+(`gh release create vX.Y.Z --target <sha>`): OpenBao refuses any commit that
+isn't on the list.
 Take a commit off that list once no caller uses it. Then bump the SHA and the comment
 in each caller: `examples/caller.yml`, biwbass/dev-template, the workflow
 template in biwbass/.github, and every repo that runs the reviewer. Every

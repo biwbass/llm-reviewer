@@ -7,9 +7,8 @@ on:
 
 jobs:
   review:
-    uses: biwbass/llm-reviewer/.github/workflows/review.yml@f39392ab8589169d22e2703267e8e70d1a0e9ff6 # v1.7.1
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@0a4dafcd55a69a2a26575479989aad887671e1c8 # v2.0.0
     with:
-      reviewer-ref: f39392ab8589169d22e2703267e8e70d1a0e9ff6 # v1.7.1, keep in step with uses: above
       # Lets the review approve or request changes, not just comment. Remove
       # for comment-only reviews.
       verdicts: true
@@ -19,3 +18,5 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      # Lets the reviewer prove to OpenBao which workflow it is, to get its key.
+      id-token: write

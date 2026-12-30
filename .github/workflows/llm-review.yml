@@ -12,7 +12,7 @@ on:
 
 jobs:
   review:
-    uses: biwbass/llm-reviewer/.github/workflows/review.yml@0a4dafcd55a69a2a26575479989aad887671e1c8 # unreleased, v2.0.0 next
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@0a4dafcd55a69a2a26575479989aad887671e1c8 # v2.0.0
     # Lets the review approve or request changes, not just comment.
     with:
       verdicts: true
