@@ -18,8 +18,9 @@ reads this file from the base branch.
 
 - `.github/workflows/llm-review.yml` calls a reusable workflow in
   `biwbass/llm-reviewer` (this repo's `review.yml`, pinned to a release SHA).
-- It needs no `secrets:` block: the router key and the review App's
-  credential are in the runner's environment.
+- It needs no `secrets:` block: the router key is in the
+  runner's environment, and the review App's key comes from OpenBao at run
+  time, for which the caller grants `id-token: write`.
 - It already skips drafts and PRs from forks.
 - `main` requires its "LLM review" check, which fails only on a change
   request; admins can override.
