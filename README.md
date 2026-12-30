@@ -15,8 +15,8 @@ client `reviewer`. Tracked in
 
 Copy [`examples/caller.yml`](examples/caller.yml) to
 `.github/workflows/llm-review.yml` in that repo. That's all: the job runs on
-the `llm-reviewer` runners, which have the router key and the App's
-credential, and the App is installed on every repo in the org.
+the `llm-reviewer` runners, which have the router key and can reach OpenBao
+for the App's key, and the App is installed on every repo in the org.
 
 The workflow skips drafts and PRs from forks. A fork's token can't post a
 review, and fork code shouldn't run on a self-hosted runner. Keep the org's
@@ -65,10 +65,16 @@ The App must have "Contents: Read and write", accepted on the installation.
 Without it the token step shows an error, the threads stay open, and the
 review and its check are unaffected.
 
-The App's Client ID and private key are in the runner pods' environment
-(`REVIEW_APP_CLIENT_ID`, `REVIEW_APP_PRIVATE_KEY`), from OpenBao at
-`secret/llm-reviewer/review-app`. If they're missing, the run logs a warning
-and posts as `github-actions[bot]` with the job's own token.
+The App's Client ID and private key are in OpenBao, at
+`secret/llm-reviewer/review-app`, and never on the runner. The workflow shows
+OpenBao a GitHub identity token, which names the workflow file and commit the
+job runs. OpenBao gives the key only to `review.yml` at a commit on its list
+(homelab-infra `openbao/github-actions.tf`), so another workflow on the same
+runner gets nothing. If OpenBao refuses or can't be reached, the run fails and
+posts no check.
+
+That only holds while nothing from the calling repo runs in the job. So the
+workflow never checks out its code or restores its Actions cache.
 
 The App is separate from `review-runner-biwbass`, which registers the runner
 scale set: that one can manage the org's self-hosted runners, and its key has
@@ -290,8 +296,12 @@ it with a `reviewer-ref` input. From v2.0.0 that input is gone, because the
 script runs with the App's key: remove the line when bumping, or the workflow
 won't start.
 
-To release: merge to `main`, then create a release `vX.Y.Z` on that commit
-(`gh release create vX.Y.Z --target <sha>`). Then bump the SHA and the comment
+A caller's job also needs the `id-token: write` permission, from v2.0.0 on.
+
+To release: add the commit to `reviewer_commits` in homelab-infra
+`openbao/variables.tf` and apply it, merge to `main` with a merge commit, then
+create a release `vX.Y.Z` on it (`gh release create vX.Y.Z --target <sha>`).
+Take a commit off that list once no caller uses it. Then bump the SHA and the comment
 in each caller: `examples/caller.yml`, biwbass/dev-template, the workflow
 template in biwbass/.github, and every repo that runs the reviewer. Every
 action inside `review.yml` is pinned the same way.
@@ -301,7 +311,6 @@ action inside `review.yml` is pinned the same way.
 | Variable | Default | |
 |---|---|---|
 | `LLM_ROUTER_KEY` | (required) | set on the runner pods, from OpenBao `secret/llm-reviewer/router-key` |
-| `REVIEW_APP_CLIENT_ID`, `REVIEW_APP_PRIVATE_KEY` | (optional) | set on the runner pods, from OpenBao `secret/llm-reviewer/review-app`; read by the workflow, not the script |
 | `LLM_BASE_URL` | the router, above | |
 | `LLM_MODEL` | `coder` | workflow input `model` |
 | `LLM_TIMEOUT` | `1000` | seconds per request |

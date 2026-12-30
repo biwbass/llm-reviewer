@@ -2,10 +2,15 @@
 # examples/caller.yml: on pull_request, `uses:` this file.
 #
 # It runs on the llm-reviewer scale set (homelab-infra
-# apps/arc-runners-llm-reviewer), whose pods carry LLM_ROUTER_KEY and the
-# review App's credential, and can reach the LLM router. The script is checked out from this repo each run,
-# and setup-python provides the interpreter, so the run doesn't depend on
-# what the runner image ships.
+# apps/arc-runners-llm-reviewer), whose pods carry LLM_ROUTER_KEY and can
+# reach the LLM router and OpenBao. The review App's key is not on the runner:
+# OpenBao hands it to this workflow only, at the commits listed in
+# homelab-infra openbao/github-actions.tf. The script is checked out from this
+# repo each run, and setup-python provides the interpreter, so the run doesn't
+# depend on what the runner image ships.
+#
+# So nothing from the calling repo may run in this job: not its code, and not
+# its Actions cache, which its own workflows can write to.
 name: LLM review
 
 on:
@@ -44,6 +49,8 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      # Proves to OpenBao which workflow this is.
+      id-token: write
     # One review per PR at a time: a new push cancels the review of the old
     # head. Concurrency groups are per repo, so PR numbers can't collide.
     concurrency:
@@ -76,46 +83,59 @@ jobs:
           path: .llm-reviewer
           persist-credentials: false
 
-      # Runner pods start empty, so setup-python would download and install
-      # the interpreter on every run (about 80 s on the Pis). Cache the
-      # installed tool-cache folder instead: setup-python finds 3.12 there
-      # and skips the download. Caches belong to the calling repo, so each
-      # repo fills its own on its first review. Bump the -v suffix to pick
-      # up a newer 3.12 patch release.
-      - name: Cache Python
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.tool_cache }}/Python
-          key: python-${{ env.PYTHON_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
-
+      # Downloaded every run. Don't cache it: the cache belongs to the calling
+      # repo, whose workflows could swap in an interpreter of their own.
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
-      # The review is posted as the llm-review GitHub App. Its Client ID and
-      # private key are in the runner pod's environment (REVIEW_APP_*, from
-      # OpenBao), which action inputs can't read directly, so this step hands
-      # them on as masked outputs. Without them the review falls back to
-      # github-actions[bot].
-      - name: Read the review App credential
+      # The review is posted as the llm-review GitHub App. OpenBao gives out its
+      # Client ID and key for a GitHub identity token that names this workflow
+      # at an approved commit. The key goes on to the next steps as a masked
+      # output.
+      - name: Get the review App's key from OpenBao
         id: app
         shell: bash
+        env:
+          BAO_ADDR: https://openbao.jordanthomas.site:8200
         run: |
-          if [ -z "${REVIEW_APP_CLIENT_ID:-}" ] || [ -z "${REVIEW_APP_PRIVATE_KEY:-}" ]; then
-            echo "::warning::REVIEW_APP_CLIENT_ID or REVIEW_APP_PRIVATE_KEY is not set on this runner; posting as github-actions[bot]"
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          set -euo pipefail
+          jwt=$(curl -fsS --retry 3 --max-time 20 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=openbao" | jq -er .value)
+          echo "::add-mask::$jwt"
+
+          # Prints OpenBao's answer, or its error and fails.
+          bao() {
+            local out
+            out=$(curl -sS --retry 3 --retry-connrefused --max-time 20 "$@") || {
+              echo "::error::Could not reach OpenBao" >&2
+              return 1
+            }
+            if jq -e '.errors' <<< "$out" > /dev/null; then
+              echo "::error::OpenBao refused: $(jq -r '.errors | join("; ")' <<< "$out")" >&2
+              return 1
+            fi
+            printf '%s' "$out"
+          }
+
+          token=$(jq -n --arg jwt "$jwt" '{role: "llm-review", jwt: $jwt}' \
+            | bao -X POST --data @- "$BAO_ADDR/v1/auth/github-actions/login" \
+            | jq -er .auth.client_token)
+          echo "::add-mask::$token"
+          secret=$(bao -H @- "$BAO_ADDR/v1/secret/data/llm-reviewer/review-app" \
+            <<< "X-Vault-Token: $token")
+
+          key=$(jq -er .data.data.private_key <<< "$secret")
           while IFS= read -r line; do
-            [ -n "$line" ] && echo "::add-mask::$line"
-          done <<< "$REVIEW_APP_PRIVATE_KEY"
+            [ -z "$line" ] || echo "::add-mask::$line"
+          done <<< "$key"
           delim="KEY_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
           {
-            echo "present=true"
-            echo "client-id=$REVIEW_APP_CLIENT_ID"
+            echo "client-id=$(jq -er .data.data.client_id <<< "$secret")"
             echo "private-key<<$delim"
-            printf '%s\n' "$REVIEW_APP_PRIVATE_KEY"
+            printf '%s\n' "$key"
             echo "$delim"
           } >> "$GITHUB_OUTPUT"
 
@@ -125,7 +145,6 @@ jobs:
       # when the job ends.
       - name: Get a token for the review App
         id: token
-        if: steps.app.outputs.present == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ steps.app.outputs.client-id }}
@@ -139,7 +158,7 @@ jobs:
       - name: Review
         id: review
         env:
-          GITHUB_TOKEN: ${{ steps.token.outputs.token || github.token }}
+          GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LLM_MODEL: ${{ inputs.model }}
           MAX_PROMPT_CHARS: ${{ inputs.max-prompt-chars }}
@@ -159,7 +178,7 @@ jobs:
       # may fail the job: the review is already posted.
       - name: Get a token to resolve settled threads
         id: resolve-token
-        if: steps.review.outputs.resolve != '' && steps.app.outputs.present == 'true'
+        if: steps.review.outputs.resolve != ''
         continue-on-error: true
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
