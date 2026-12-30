@@ -196,9 +196,8 @@ one of them starts with verdicts on. Remove the line for comment-only
 reviews. In a caller:
 
 ```yaml
-    uses: biwbass/llm-reviewer/.github/workflows/review.yml@6aba32775a4d4cf419fb7f2a454bfbe6da146c21 # v1.7.0
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@<sha> # vX.Y.Z
     with:
-      reviewer-ref: 6aba32775a4d4cf419fb7f2a454bfbe6da146c21 # v1.7.0
       verdicts: true
 ```
 
@@ -280,16 +279,16 @@ to mean a person approved.
 ## Releases and pinning
 
 Callers pin a **tagged release by its commit SHA**, never `@main` or a bare
-tag, and pass the same SHA as `reviewer-ref`:
+tag:
 
 ```yaml
     uses: biwbass/llm-reviewer/.github/workflows/review.yml@<sha> # vX.Y.Z
-    with:
-      reviewer-ref: <sha> # vX.Y.Z
 ```
 
-`reviewer-ref` is the ref the script is checked out at. Leave it out and the
-pinned workflow still runs `main`'s script.
+The script is checked out at that same commit. Up to v1.7.1 the caller chose
+it with a `reviewer-ref` input. From v2.0.0 that input is gone, because the
+script runs with the App's key: remove the line when bumping, or the workflow
+won't start.
 
 To release: merge to `main`, then create a release `vX.Y.Z` on that commit
 (`gh release create vX.Y.Z --target <sha>`). Then bump the SHA and the comment

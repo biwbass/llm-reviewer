@@ -11,10 +11,6 @@ name: LLM review
 on:
   workflow_call:
     inputs:
-      reviewer-ref:
-        description: Ref of biwbass/llm-reviewer to run the script from.
-        type: string
-        default: main
       model:
         description: Router model name.
         type: string
@@ -59,11 +55,24 @@ jobs:
     env:
       PYTHON_VERSION: "3.12"
     steps:
+      # The script always comes from the same commit as this workflow file. A
+      # caller must not pick another: the script runs with the review App's
+      # key, and in a public repo a commit can come from anyone's fork.
+      - name: Check the reviewer's commit is known
+        env:
+          REVIEWER_SHA: ${{ job.workflow_sha }}
+        run: |
+          # Empty would make checkout fall back to main without saying so.
+          if [ -z "$REVIEWER_SHA" ]; then
+            echo "::error::job.workflow_sha is empty, so the reviewer's commit is unknown"
+            exit 1
+          fi
+
       - name: Check out the reviewer
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: biwbass/llm-reviewer
-          ref: ${{ inputs.reviewer-ref }}
+          ref: ${{ job.workflow_sha }}
           path: .llm-reviewer
           persist-credentials: false
 
