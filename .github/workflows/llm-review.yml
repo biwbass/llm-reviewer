@@ -12,7 +12,7 @@ on:
 
 jobs:
   review:
-    uses: biwbass/llm-reviewer/.github/workflows/review.yml@109f98d5191c43f6f6cf15b3c774f72dabbf09c7 # unreleased, v2.0.0 next
+    uses: biwbass/llm-reviewer/.github/workflows/review.yml@0a4dafcd55a69a2a26575479989aad887671e1c8 # unreleased, v2.0.0 next
     # Lets the review approve or request changes, not just comment.
     with:
       verdicts: true
@@ -20,3 +20,5 @@ jobs:
     permissions:
       contents: read
       pull-requests: write
+      # For OpenBao, which gives the review App's key to this workflow only.
+      id-token: write
